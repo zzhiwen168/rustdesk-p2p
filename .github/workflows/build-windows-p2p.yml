@@ -1,6 +1,7 @@
 # 文件功能：RustDesk Windows x64（集成嵌入式 EasyTier P2P 内核）GitHub Actions 一键自动化构建与安装包打包工作流
+# 兼容特性：支持原生 SHA-256 与 SHA-1 Git 仓库检出（绕过老版 actions/checkout 仅识别 40 位 SHA-1 的限制），且零凭据落盘。
 # 产出物：
-# 1. rustdesk-p2p-windows-x64-setup：标准 Windows 安装程序 RustDesk-P2P-1.5.3-x64-Setup.exe（受保护目录、ACL 配置、干净卸载）
+# 1. rustdesk-p2p-windows-x64-setup：全简体中文标准 Windows 安装程序 RustDesk-P2P-1.5.3-x64-Setup.exe
 # 2. rustdesk-p2p-windows-x64-portable：完整便携目录包（RustDesk.exe + librustdesk.dll + 校验通过的 rustdesk_p2p.dll）
 
 name: Build RustDesk Windows P2P (Embedded EasyTier)
@@ -11,28 +12,106 @@ on:
     branches:
       - "p2p-*"
 
+permissions:
+  contents: read
+
 env:
   RUSTDESK_RUST_VERSION: "1.75.0"
   P2P_RUST_VERSION: "1.100.1"
+  CARGO_EXPAND_VERSION: "1.0.95"
+  FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
+  BRIDGE_FLUTTER_VERSION: "3.22.3"
   FLUTTER_VERSION: "3.24.5"
   LLVM_VERSION: "15.0.6"
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   RUSTDESK_ENGINE_SHA256: "ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e"
 
 jobs:
-  # 复用官方 bridge.yml 生成 Flutter-Rust 桥接文件（bridge_generated.rs 与 *.freezed.dart）
+  # 仅生成 Windows x64（Flutter 3.24.5）所需的 flutter-rust-bridge 桥接文件，兼容 SHA-256 仓库
   generate-bridge:
-    uses: ./.github/workflows/bridge.yml
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout source code (SHA-256 & SHA-1 compatible, no persisted credentials)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git --version
+          AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git rev-parse --show-object-format
+          git log -n 1 --oneline
+
+      - name: Install prerequisites
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ca-certificates clang cmake curl gcc git g++ \
+            libclang-dev libgtk-3-dev llvm-dev nasm ninja-build pkg-config wget
+
+      - name: Install Rust 1.75 toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: "1.75"
+          targets: x86_64-unknown-linux-gnu
+          components: "rustfmt"
+
+      - name: Install Flutter 3.22.3 (for bridge codegen)
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.BRIDGE_FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install flutter_rust_bridge_codegen and prepare Flutter deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install cargo-expand --version ${{ env.CARGO_EXPAND_VERSION }} --locked
+          cargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features "uuid" --locked
+          sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+          pushd flutter && flutter pub get --enforce-lockfile && popd
+
+      - name: Run flutter_rust_bridge_codegen
+        run: |
+          ~/.cargo/bin/flutter_rust_bridge_codegen \
+            --rust-input ./src/flutter_ffi.rs \
+            --dart-output ./flutter/lib/generated_bridge.dart \
+            --c-output ./flutter/macos/Runner/bridge_generated.h
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+
+      - name: Upload bridge artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bridge-artifact
+          path: |
+            ./src/bridge_generated.rs
+            ./src/bridge_generated.io.rs
+            ./flutter/lib/generated_bridge.dart
+            ./flutter/lib/generated_bridge.freezed.dart
+            ./flutter/macos/Runner/bridge_generated.h
+            ./flutter/ios/Runner/bridge_generated.h
 
   build-windows-x64-p2p:
     needs: [generate-bridge]
     runs-on: windows-2022
     steps:
-      - name: Checkout RustDesk repo
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          persist-credentials: false
-          submodules: recursive
+      - name: Checkout RustDesk repo (SHA-256 & SHA-1 compatible, no persisted credentials)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          git --version
+          $authB64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:GH_TOKEN"))
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $authB64" `
+            clone --depth 1 --branch "$env:GITHUB_REF_NAME" "https://github.com/$env:GITHUB_REPOSITORY.git" .
+          if ($LASTEXITCODE -ne 0) { throw "git clone 失败 (exit=$LASTEXITCODE)" }
+          git rev-parse --show-object-format
+          git log -n 1 --oneline
 
       - name: Restore bridge files
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -142,7 +221,6 @@ jobs:
           python .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
           if ($LASTEXITCODE -ne 0) { throw "RustDesk 客户端构建失败" }
           Move-Item ./flutter/build/windows/x64/runner/Release ./rustdesk-out
-          # 同步打包官方验证过的虚拟显示器驱动（与官方 flutter-build.yml 一致）
           Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
           if ((Get-FileHash usbmmidd_v2.zip -Algorithm SHA256).Hash -ne '629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51') {
             throw "usbmmidd_v2.zip SHA256 校验失败"
@@ -186,14 +264,14 @@ jobs:
           Get-Item $expectedExe | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize
 
       - name: Upload Windows Installer EXE
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: rustdesk-p2p-windows-x64-setup
           path: dist-installer/RustDesk-P2P-1.5.3-x64-Setup.exe
           if-no-files-found: error
 
       - name: Upload full portable Windows P2P package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: rustdesk-p2p-windows-x64-portable
           path: rustdesk-out
