@@ -1,0 +1,63 @@
+# 文件功能：RustDesk 嵌入式 P2P 传输内核库（rustdesk_p2p）的 Cargo 项目配置。
+# 编译产物包含：
+# 1. rustdesk_p2p.dll (cdylib)：通过稳定 C-ABI 被 RustDesk 核心 librustdesk.dll 动态加载，避免依赖冲突。
+# 2. rustdesk_p2p_poc.exe (bin)：阶段 1 独立实测工具，用于验证真实网络下的 NAT 识别、热切 P2P、延迟与带宽。
+
+[workspace]
+
+[package]
+name = "rustdesk_p2p"
+version = "0.1.0"
+edition = "2024"
+description = "Embedded EasyTier No-TUN P2P transport engine and C-ABI bridge for RustDesk"
+
+[lib]
+name = "rustdesk_p2p"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "rustdesk_p2p_poc"
+path = "src/bin/poc.rs"
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1.92"
+clap = { version = "4.6.7", features = ["derive"] }
+easytier = { git = "https://github.com/EasyTier/EasyTier.git", rev = "4efa852c54018ccfb8a86a577827dabc821dd75a", default-features = false, features = [
+    "aes-gcm",
+    "ring-crypto",
+    "smoltcp",
+    "socks5",
+    "ffi-dataplane",
+    "upnp",
+    "tcp-hole-punch",
+    "zstd",
+    "management",
+    "logging",
+] }
+easytier-core = { git = "https://github.com/EasyTier/EasyTier.git", rev = "4efa852c54018ccfb8a86a577827dabc821dd75a", default-features = false, features = [
+    "proxy-smoltcp-stack",
+    "management",
+    "web-client",
+] }
+network-interface = "2.0.5"
+once_cell = "1.21"
+parking_lot = "0.12.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.53", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1.26", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

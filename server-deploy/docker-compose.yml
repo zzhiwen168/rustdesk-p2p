@@ -1,0 +1,24 @@
+# 文件功能：自建 VPS 端 RustDesk 服务端（hbbs + hbbr）Docker Compose 编排模板
+# 说明：
+# - hbbs 保持 network_mode: host，确保精准获取客户端真实公网 IP，端口 21115/21116(TCP+UDP)/21118 不受影响。
+# - hbbr 仅映射桌面端中继端口 21117，释放 21119 供 EasyTier P2P 锚点节点复用。
+
+services:
+  hbbs:
+    image: ghcr.io/rustdesk/rustdesk-server:latest
+    container_name: rustdesk-hbbs
+    command: hbbs -r <YOUR_VPS_PUBLIC_IP>:21117
+    network_mode: host
+    volumes:
+      - ./data:/root
+    restart: unless-stopped
+
+  hbbr:
+    image: ghcr.io/rustdesk/rustdesk-server:latest
+    container_name: rustdesk-hbbr
+    command: hbbr
+    ports:
+      - "21117:21117"
+    volumes:
+      - ./data:/root
+    restart: unless-stopped

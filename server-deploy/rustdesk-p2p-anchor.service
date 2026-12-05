@@ -1,0 +1,32 @@
+# 文件功能：VPS 端 EasyTier P2P 锚点与兜底中继节点的最小权限 systemd 守护进程配置模板
+# 安全说明：
+# 1. 使用专用无登录低权限系统用户 rustdesk-p2p 运行，禁止使用 root。
+# 2. 私有网络密钥仅存于仅服务用户可读的 /etc/rustdesk-p2p/anchor.toml (chmod 640, root:rustdesk-p2p)，
+#    ExecStart 仅传入配置文件路径，进程参数（ps/procfs）中完全不出现任何密钥。
+# 3. 关闭 --relay-all-peer-rpc，仅允许同私有网络内节点协调与兜底中继，启用 systemd 安全沙箱与资源配额。
+
+[Unit]
+Description=RustDesk P2P Embedded EasyTier Anchor & Relay Node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rustdesk-p2p
+Group=rustdesk-p2p
+WorkingDirectory=/opt/rustdesk-p2p
+ExecStart=/opt/rustdesk-p2p/easytier-core -c /etc/rustdesk-p2p/anchor.toml
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+MemoryMax=256M
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

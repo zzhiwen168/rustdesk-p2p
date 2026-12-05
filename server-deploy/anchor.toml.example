@@ -1,0 +1,21 @@
+# 文件功能：VPS 锚点节点 EasyTier TOML 配置模板（部署时请复制到 /etc/rustdesk-p2p/anchor.toml）
+# 安全要求：
+#   sudo chown root:rustdesk-p2p /etc/rustdesk-p2p/anchor.toml
+#   sudo chmod 640 /etc/rustdesk-p2p/anchor.toml
+#   使用 `openssl rand -hex 24` 生成 48 位高熵随机密钥填入 network_secret
+
+hostname = "rustdesk-vps-anchor"
+listeners = [
+    "tcp://0.0.0.0:21119",
+    "tcp://0.0.0.0:11010",
+    "udp://0.0.0.0:11010",
+]
+
+[network_identity]
+network_name = "<REPLACE_WITH_YOUR_PRIVATE_NETWORK_NAME>"
+network_secret = "<REPLACE_WITH_OPENSSL_RAND_HEX_24>"
+
+[flags]
+no_tun = true
+multi_thread = true
+enable_encryption = true

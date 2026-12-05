@@ -1,0 +1,200 @@
+# 文件功能：RustDesk Windows x64（集成嵌入式 EasyTier P2P 内核）GitHub Actions 一键自动化构建与安装包打包工作流
+# 产出物：
+# 1. rustdesk-p2p-windows-x64-setup：标准 Windows 安装程序 RustDesk-P2P-1.5.3-x64-Setup.exe（受保护目录、ACL 配置、干净卸载）
+# 2. rustdesk-p2p-windows-x64-portable：完整便携目录包（RustDesk.exe + librustdesk.dll + 校验通过的 rustdesk_p2p.dll）
+
+name: Build RustDesk Windows P2P (Embedded EasyTier)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "p2p-*"
+
+env:
+  RUSTDESK_RUST_VERSION: "1.75.0"
+  P2P_RUST_VERSION: "1.100.1"
+  FLUTTER_VERSION: "3.24.5"
+  LLVM_VERSION: "15.0.6"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  RUSTDESK_ENGINE_SHA256: "ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e"
+
+jobs:
+  # 复用官方 bridge.yml 生成 Flutter-Rust 桥接文件（bridge_generated.rs 与 *.freezed.dart）
+  generate-bridge:
+    uses: ./.github/workflows/bridge.yml
+
+  build-windows-x64-p2p:
+    needs: [generate-bridge]
+    runs-on: windows-2022
+    steps:
+      - name: Checkout RustDesk repo
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Install protoc (for EasyTier protobuf)
+        uses: arduino/setup-protoc@v3
+
+      - name: Build and verify embedded rustdesk_p2p.dll (strictly required & locked)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "rustdesk_p2p/Cargo.toml")) {
+            throw "缺少自包含的 rustdesk_p2p/Cargo.toml，终止构建"
+          }
+          if (-not (Test-Path "rustdesk_p2p/Cargo.lock")) {
+            throw "缺少锁定的 rustdesk_p2p/Cargo.lock，禁止非锁定漂移构建"
+          }
+          rustup toolchain install "${{ env.P2P_RUST_VERSION }}-x86_64-pc-windows-msvc" --profile minimal
+          Push-Location rustdesk_p2p
+          $treeOut = cargo "+${{ env.P2P_RUST_VERSION }}-x86_64-pc-windows-msvc" tree --locked --target x86_64-pc-windows-msvc -e features -i easytier --quiet
+          if ($LASTEXITCODE -ne 0) { throw ("easytier feature graph 核验失败: " + ($treeOut | Out-String)) }
+          $treeText = ($treeOut | Out-String)
+          if ($treeText -match 'easytier feature "(kcp|quic)"') {
+            throw "检测到 easytier 启用了禁止的 kcp/quic 特性（将激活 packet_proxy 隐式代理），终止构建！`n$treeText"
+          }
+          cargo "+${{ env.P2P_RUST_VERSION }}-x86_64-pc-windows-msvc" test --lib --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "rustdesk_p2p 单元测试失败" }
+          cargo "+${{ env.P2P_RUST_VERSION }}-x86_64-pc-windows-msvc" build --release --lib --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "rustdesk_p2p.dll 编译失败" }
+          Pop-Location
+          $dll = "rustdesk_p2p/target/x86_64-pc-windows-msvc/release/rustdesk_p2p.dll"
+          if (-not (Test-Path $dll)) {
+            throw "未生成预期产物: $dll"
+          }
+          New-Item -ItemType Directory -Force -Path dist-p2p | Out-Null
+          Copy-Item $dll "dist-p2p/rustdesk_p2p.dll" -Force
+          $builtHash = (Get-FileHash "dist-p2p/rustdesk_p2p.dll" -Algorithm SHA256).Hash
+          Write-Host "已构建 dist-p2p/rustdesk_p2p.dll SHA256=$builtHash"
+          if (-not (Test-Path "rustdesk_p2p/verify_dll_ffi.py")) {
+            throw "缺少强制验收脚本 rustdesk_p2p/verify_dll_ffi.py，终止构建"
+          }
+          python -O "rustdesk_p2p/verify_dll_ffi.py" --dll "dist-p2p/rustdesk_p2p.dll" --offline-only
+          if ($LASTEXITCODE -ne 0) { throw "rustdesk_p2p.dll C-ABI 离线安全回归验证失败" }
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+
+      - name: Replace engine with RustDesk custom Flutter engine (verified SHA256)
+        shell: pwsh
+        run: |
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          $actualHash = (Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne "${{ env.RUSTDESK_ENGINE_SHA256 }}") {
+            throw "windows-x64-release.zip SHA256 校验失败: 实际=$actualHash"
+          }
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release -Force
+          Move-Item -Force windows-x64-release/* "C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/"
+
+      - name: Patch Flutter 3.24.5 dropdown filter
+        shell: bash
+        run: |
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
+          cd $(dirname $(dirname $(which flutter)))
+          if [[ "3.24.5" == "${{ env.FLUTTER_VERSION }}" ]]; then
+            git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          fi
+
+      - name: Get Flutter packages
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install Rust 1.75.0 for RustDesk core
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUSTDESK_RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+
+      - name: Install vcpkg static codecs
+        shell: bash
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+          VCPKG_BINARY_SOURCES: clear
+        run: |
+          $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Build RustDesk Windows x64 and bundle verified P2P DLL
+        shell: pwsh
+        run: |
+          python .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          if ($LASTEXITCODE -ne 0) { throw "RustDesk 客户端构建失败" }
+          Move-Item ./flutter/build/windows/x64/runner/Release ./rustdesk-out
+          # 同步打包官方验证过的虚拟显示器驱动（与官方 flutter-build.yml 一致）
+          Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
+          if ((Get-FileHash usbmmidd_v2.zip -Algorithm SHA256).Hash -ne '629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51') {
+            throw "usbmmidd_v2.zip SHA256 校验失败"
+          }
+          Expand-Archive usbmmidd_v2.zip -DestinationPath . -Force
+          Remove-Item -Path usbmmidd_v2\Win32 -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat" -Force -ErrorAction SilentlyContinue
+          Move-Item -Force .\usbmmidd_v2 ./rustdesk-out/usbmmidd_v2
+          if (-not (Test-Path "dist-p2p/rustdesk_p2p.dll")) {
+            throw "缺失已编译的 dist-p2p/rustdesk_p2p.dll，禁止产出不完整安装包"
+          }
+          Copy-Item dist-p2p/rustdesk_p2p.dll ./rustdesk-out/rustdesk_p2p.dll -Force
+          $srcHash = (Get-FileHash "dist-p2p/rustdesk_p2p.dll" -Algorithm SHA256).Hash
+          $dstHash = (Get-FileHash "./rustdesk-out/rustdesk_p2p.dll" -Algorithm SHA256).Hash
+          if ($srcHash -ne $dstHash) {
+            throw "打包目录中的 rustdesk_p2p.dll 哈希与已校验产物不一致！"
+          }
+          Write-Host "打包终检 rustdesk_p2p.dll SHA256=$dstHash"
+          python -O "rustdesk_p2p/verify_dll_ffi.py" --dll "./rustdesk-out/rustdesk_p2p.dll" --offline-only
+          if ($LASTEXITCODE -ne 0) { throw "打包目录中的 rustdesk_p2p.dll 终检失败" }
+
+      - name: Run RustDesk core unit tests (including video_qos & p2p_bridge)
+        shell: bash
+        run: |
+          FEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec --vram --print-features)
+          cargo test --locked --release --lib --features "$FEATURES"
+
+      - name: Build standard Windows Installer EXE (Inno Setup 6)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            throw "Windows Runner 未找到 Inno Setup 6: $iscc"
+          }
+          & $iscc ".\installer\rustdesk-p2p.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup 打包失败" }
+          $expectedExe = ".\dist-installer\RustDesk-P2P-1.5.3-x64-Setup.exe"
+          if (-not (Test-Path $expectedExe)) {
+            throw "未生成预期安装包: $expectedExe"
+          }
+          Get-Item $expectedExe | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize
+
+      - name: Upload Windows Installer EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-p2p-windows-x64-setup
+          path: dist-installer/RustDesk-P2P-1.5.3-x64-Setup.exe
+          if-no-files-found: error
+
+      - name: Upload full portable Windows P2P package
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-p2p-windows-x64-portable
+          path: rustdesk-out
+          if-no-files-found: error
