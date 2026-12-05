@@ -16,6 +16,8 @@ permissions:
   contents: read
 
 env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
   RUSTDESK_RUST_VERSION: "1.75.0"
   P2P_RUST_VERSION: "1.100.1"
   CARGO_EXPAND_VERSION: "1.0.95"
@@ -144,7 +146,7 @@ jobs:
           if ($treeText -match 'easytier feature "(kcp|quic)"') {
             throw "检测到 easytier 启用了禁止的 kcp/quic 特性（将激活 packet_proxy 隐式代理），终止构建！`n$treeText"
           }
-          cargo "+${{ env.P2P_RUST_VERSION }}-x86_64-pc-windows-msvc" test --lib --locked --target x86_64-pc-windows-msvc
+          cargo "+${{ env.P2P_RUST_VERSION }}-x86_64-pc-windows-msvc" test --release --lib --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw "rustdesk_p2p 单元测试失败" }
           cargo "+${{ env.P2P_RUST_VERSION }}-x86_64-pc-windows-msvc" build --release --lib --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw "rustdesk_p2p.dll 编译失败" }

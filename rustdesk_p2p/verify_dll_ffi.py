@@ -31,6 +31,15 @@ import sys
 import threading
 import time
 
+# 英文 Windows Runner（如 GitHub Actions windows-2022）默认终端编码为 cp1252，
+# 强制切换标准输出/错误流为 UTF-8，避免打印中文校验日志时触发 charmap UnicodeEncodeError。
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 
 def require(condition: bool, message: str) -> None:
     if not condition:
