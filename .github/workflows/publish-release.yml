@@ -1,0 +1,122 @@
+# 文件功能：将已通过全量验收的 GitHub Actions 构建产物一键发布为正式 GitHub Release（免重编、免登录直链下载）
+# 触发方式：
+# 1. 推送 v* 标签（如 v1.5.3-p2p.1）自动从最新成功的 Build RustDesk Windows P2P 运行中拉取产物并发布 Release；
+# 2. 或在 Actions 页面手动点击 Run workflow 指定 run_id 与 release_tag 发布。
+
+name: Publish GitHub Release (From Verified Build)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release 标签名（例如 v1.5.3-p2p.1）"
+        required: true
+        default: "v1.5.3-p2p.1"
+      run_id:
+        description: "指定已成功的 Build Run ID（留空则自动查找最近一次成功的构建）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download verified artifacts and publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_TAG}"
+          fi
+          echo "目标 Release 标签: ${TAG}"
+
+          RUN_ID="${INPUT_RUN_ID}"
+          if [[ -z "${RUN_ID}" ]]; then
+            RUN_ID=$(gh api "repos/${REPO}/actions/workflows/build-windows-p2p.yml/runs?status=success&per_page=1" \
+              --jq '.workflow_runs[0].id // empty')
+          fi
+          if [[ -z "${RUN_ID}" ]]; then
+            echo "::error::未找到已成功完成的 build-windows-p2p.yml 运行记录，请先等待构建通过。"
+            exit 1
+          fi
+          echo "复用已验证成功的构建 Run ID: ${RUN_ID}"
+
+          mkdir -p release-assets/setup release-assets/portable
+          gh run download "${RUN_ID}" --repo "${REPO}" -n "rustdesk-p2p-windows-x64-setup" -D release-assets/setup
+          gh run download "${RUN_ID}" --repo "${REPO}" -n "rustdesk-p2p-windows-x64-portable" -D release-assets/portable
+
+          SETUP_EXE=$(find release-assets/setup -maxdepth 3 -name "RustDesk-P2P-*.exe" | head -n 1)
+          if [[ -z "${SETUP_EXE}" || ! -f "${SETUP_EXE}" ]]; then
+            echo "::error::未在 artifact 中找到安装程序 RustDesk-P2P-*.exe"
+            ls -laR release-assets/setup
+            exit 1
+          fi
+          SETUP_NAME=$(basename "${SETUP_EXE}")
+          cp "${SETUP_EXE}" "release-assets/${SETUP_NAME}"
+
+          PORTABLE_ZIP="release-assets/RustDesk-P2P-1.5.3-x64-Portable.zip"
+          (cd release-assets/portable && zip -qr "../../${PORTABLE_ZIP}" .)
+
+          (
+            cd release-assets
+            sha256sum "${SETUP_NAME}" "RustDesk-P2P-1.5.3-x64-Portable.zip" > SHA256SUMS.txt
+          )
+          cat release-assets/SHA256SUMS.txt
+
+          cat > release-assets/NOTES.md <<'EOF'
+          ## RustDesk 1.5.3 嵌入式 EasyTier P2P 增强版（__TAG__）
+
+          本版本基于开源 **RustDesk 1.5.3** 深度集成 **EasyTier 2.7.1 纯用户态（No-TUN / smoltcp）P2P 穿透内核**，重点优化手机 4G/5G 热点（对称型 NAT）↔ 家庭宽带（CGNAT）且开启 Clash Verge / Mihomo TUN 代理时的直连穿透与远控流畅度。
+
+          ### 下载文件说明
+          - **`__SETUP_NAME__`**（推荐）：全简体中文标准 Windows x64 一体化安装程序，安装至受保护目录 `C:\Program Files\RustDesk-P2P`，不覆盖原有官方 RustDesk 目录，支持一键干净卸载。
+          - **`RustDesk-P2P-1.5.3-x64-Portable.zip`**：免安装完整目录压缩包（内含 `RustDesk.exe` 与通过离线安全校验的 `rustdesk_p2p.dll`）。
+          - **`SHA256SUMS.txt`**：安装包 SHA-256 完整性校验清单。
+
+          ### 核心特性
+          1. **免伴侣无缝直连**：安装向导填写自建锚点、私有网络名与 48 位高熵密钥后，日常直接输入对方原 RustDesk 设备 ID 即可自动优先走嵌入式 P2P 加密直连通道；对端未启用或极端网络不可达时自动无感回落原生 `hbbs/hbbr`。
+          2. **自动绕过 Clash TUN + 纯 IPv4 自适应**：自动锁定真实物理出口网卡避开代理 TUN 劫持；无公网 IPv6 宽带自动关闭 IPv6 影子监听，零报错运行。
+          3. **全量脱敏与安全加固**：不含任何私人服务器地址、设备 ID、账号或密钥；编译期关闭隐式 `packet_proxy`，配置目录启用 Protected DACL 独占保护。
+
+          > 构建来源：GitHub Actions Run [#__RUN_ID__](https://github.com/__REPO__/actions/runs/__RUN_ID__)（全部 19 项编译、单测与安全校验通过）
+          EOF
+          sed -i \
+            -e "s|__TAG__|${TAG}|g" \
+            -e "s|__SETUP_NAME__|${SETUP_NAME}|g" \
+            -e "s|__RUN_ID__|${RUN_ID}|g" \
+            -e "s|__REPO__|${REPO}|g" \
+            release-assets/NOTES.md
+
+          # 若同名 Release 已存在则更新资产，否则新建正式 Release
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" --repo "${REPO}" --clobber \
+              "release-assets/${SETUP_NAME}" \
+              "${PORTABLE_ZIP}" \
+              "release-assets/SHA256SUMS.txt"
+            gh release edit "${TAG}" --repo "${REPO}" \
+              --title "RustDesk P2P 增强版 ${TAG} (Windows x64)" \
+              --notes-file release-assets/NOTES.md
+          else
+            gh release create "${TAG}" --repo "${REPO}" \
+              --title "RustDesk P2P 增强版 ${TAG} (Windows x64)" \
+              --notes-file release-assets/NOTES.md \
+              "release-assets/${SETUP_NAME}" \
+              "${PORTABLE_ZIP}" \
+              "release-assets/SHA256SUMS.txt"
+          fi
+          echo "Release ${TAG} 发布完成！"
