@@ -466,8 +466,33 @@ impl Client {
             ));
         }
 
+        let other_server = interface.get_lch().read().unwrap().other_server.clone();
+        let (peer, other_server, key, token) = if let Some((a, b, c)) = other_server.as_ref() {
+            (a.as_ref(), b.as_ref(), c.as_ref(), "")
+        } else {
+            (peer, "", key, token)
+        };
+        let (rendezvous_server, servers, contained) = if other_server.is_empty() {
+            crate::get_rendezvous_server(1_000).await
+        } else {
+            if other_server == PUBLIC_SERVER {
+                (
+                    check_port(RENDEZVOUS_SERVERS[0], RENDEZVOUS_PORT),
+                    RENDEZVOUS_SERVERS[1..]
+                        .iter()
+                        .map(|x| x.to_string())
+                        .collect(),
+                    true,
+                )
+            } else {
+                (check_port(other_server, RENDEZVOUS_PORT), Vec::new(), true)
+            }
+        };
+
         // 优先尝试嵌入式 EasyTier P2P 通道（所有同步 FFI 阻塞调用均放进 spawn_blocking，不阻塞 RustDesk 异步执行器）。
-        // 若对端离线、虚拟地址冲突或远端 21118 不可达则立即报错并无感回落原生 hbbs/hbbr；完整保留上层原生加密与认证校验。
+        // 建隧道的同时并发向 hbbs 拉取对端官方签名公钥 SignedIdPk，并在 P2P 隧道上执行完整原生 secure_connection，
+        // 实现「EasyTier 48位密钥加密 + RustDesk 原生 hbbs 公钥验签与独立会话密钥」真双层端到端加密（绿盾牌、零弹窗）。
+        // 任何验签失败、对端旧版不响应公钥握手或隧道异常均 fail-closed 放弃并自动回落原生连接，绝不静默降级为非加密直连。
         let p2p_started = if !interface.is_force_relay() {
             tokio::task::spawn_blocking(|| crate::p2p_bridge::ensure_started(false))
                 .await
@@ -506,85 +531,114 @@ impl Client {
                 .unwrap_or(None);
                 if let Some(local_port) = maybe_port {
                     let local_endpoint = format!("127.0.0.1:{}", local_port);
-                    // 在进入上层原生加密认证前先连回环并做非消耗性 peek(1 字节)，验证受控端 RustDesk 服务真实存活并已开始下发首包；
-                    // 若恰逢受控端停服竞态导致连接立即 EOF 或超时，则丢弃该隧道并无感回落原生连接，同时完整保留上层原生认证策略。
-                    let p2p_stream_res: Result<Stream, String> = async {
-                        let raw_tcp = tokio::time::timeout(
-                            std::time::Duration::from_millis(CONNECT_TIMEOUT),
-                            tokio::net::TcpStream::connect(local_endpoint.as_str()),
+                    let switch_code = interface.get_switch_code();
+                    // 并发建隧道探活 + 向 hbbs 拉取对端官方签名公钥 SignedIdPk，不增加额外串行等待时间
+                    let (p2p_stream_res, signed_pk_res) = tokio::join!(
+                        async {
+                            let raw_tcp = tokio::time::timeout(
+                                std::time::Duration::from_millis(CONNECT_TIMEOUT),
+                                tokio::net::TcpStream::connect(local_endpoint.as_str()),
+                            )
+                            .await
+                            .map_err(|_| "连接本地 P2P 回环入口超时".to_owned())?
+                            .map_err(|e| format!("连接本地 P2P 回环入口失败: {e}"))?;
+                            let _ = raw_tcp.set_nodelay(true);
+                            let mut probe = [0u8; 1];
+                            let peeked = tokio::time::timeout(
+                                std::time::Duration::from_millis(2500),
+                                raw_tcp.peek(&mut probe),
+                            )
+                            .await
+                            .map_err(|_| {
+                                "等待受控端 RustDesk 协议首包超时（受控端服务可能尚未就绪）"
+                                    .to_owned()
+                            })?
+                            .map_err(|e| format!("探测受控端首包读取异常: {e}"))?;
+                            if peeked == 0 {
+                                return Err(
+                                    "受控端 RustDesk 本地服务未就绪或刚停服（认证前收到 EOF）"
+                                        .to_owned(),
+                                );
+                            }
+                            let peer_addr = raw_tcp.peer_addr().unwrap_or_else(|_| {
+                                std::net::SocketAddr::from(([127, 0, 0, 1], local_port))
+                            });
+                            Ok::<Stream, String>(Stream::Tcp(hbb_common::tcp::FramedStream::from(
+                                raw_tcp, peer_addr,
+                            )))
+                        },
+                        Self::fetch_peer_signed_pk_from_hbbs(
+                            peer,
+                            key,
+                            token,
+                            conn_type,
+                            switch_code,
+                            &rendezvous_server,
+                            &servers,
                         )
-                        .await
-                        .map_err(|_| "连接本地 P2P 回环入口超时".to_owned())?
-                        .map_err(|e| format!("连接本地 P2P 回环入口失败: {e}"))?;
-                        let _ = raw_tcp.set_nodelay(true);
-                        let mut probe = [0u8; 1];
-                        let peeked = tokio::time::timeout(
-                            std::time::Duration::from_millis(2500),
-                            raw_tcp.peek(&mut probe),
-                        )
-                        .await
-                        .map_err(|_| "等待受控端 RustDesk 协议首包超时（受控端服务可能尚未就绪）".to_owned())?
-                        .map_err(|e| format!("探测受控端首包读取异常: {e}"))?;
-                        if peeked == 0 {
-                            return Err("受控端 RustDesk 本地服务未就绪或刚停服（认证前收到 EOF）".to_owned());
+                    );
+                    match (p2p_stream_res, signed_pk_res) {
+                        (Ok(mut stream), Ok(signed_id_pk)) if !signed_id_pk.is_empty() => {
+                            match Self::secure_connection(peer, signed_id_pk, key, &mut stream)
+                                .await
+                            {
+                                Ok(Some(verified_pk)) if stream.is_secured() => {
+                                    let label = if state == 2 {
+                                        "EasyTier-P2P"
+                                    } else {
+                                        "EasyTier-P2P(Upgrading)"
+                                    };
+                                    log::info!(
+                                        "已通过嵌入式 P2P 双层端到端加密通道连通 {} (local={}, mode={}, hbbs_verified=true)",
+                                        peer,
+                                        local_endpoint,
+                                        label
+                                    );
+                                    return Ok((
+                                        (stream, true, Some(verified_pk), None, label),
+                                        (0, "".to_owned()),
+                                        false,
+                                    ));
+                                }
+                                Ok(_) => {
+                                    log::warn!(
+                                        "嵌入式 P2P 通道 {} 未完成原生端到端密钥协商（对端可能为旧版或公钥不匹配），拒绝降级并自动回落原生连接",
+                                        peer
+                                    );
+                                }
+                                Err(err) => {
+                                    log::warn!(
+                                        "嵌入式 P2P 通道 {} 原生公钥握手失败，自动回落原生连接: {}",
+                                        peer,
+                                        err
+                                    );
+                                }
+                            }
                         }
-                        let peer_addr = raw_tcp
-                            .peer_addr()
-                            .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], local_port)));
-                        Ok(Stream::Tcp(hbb_common::tcp::FramedStream::from(
-                            raw_tcp, peer_addr,
-                        )))
-                    }
-                    .await;
-                    match p2p_stream_res {
-                        Ok(stream) => {
-                            let label = if state == 2 {
-                                "EasyTier-P2P"
-                            } else {
-                                "EasyTier-P2P(Upgrading)"
-                            };
-                            log::info!(
-                                "已通过嵌入式 P2P 内核连通 {} (local={}, mode={})",
-                                peer,
-                                local_endpoint,
-                                label
-                            );
-                            return Ok(((stream, true, None, None, label), (0, "".to_owned()), false));
-                        }
-                        Err(err) => {
+                        (Err(err), _) => {
                             log::warn!(
                                 "嵌入式 P2P 隧道连接 {} 失败，自动回落原生连接: {}",
                                 peer,
                                 err
                             );
                         }
+                        (_, Err(err)) => {
+                            log::warn!(
+                                "从 hbbs 拉取 {} 签名公钥失败，拒绝跳过验签并自动回落原生连接: {}",
+                                peer,
+                                err
+                            );
+                        }
+                        _ => {
+                            log::warn!(
+                                "hbbs 未返回 {} 的有效签名公钥，自动回落原生连接",
+                                peer
+                            );
+                        }
                     }
                 }
             }
         }
-
-        let other_server = interface.get_lch().read().unwrap().other_server.clone();
-        let (peer, other_server, key, token) = if let Some((a, b, c)) = other_server.as_ref() {
-            (a.as_ref(), b.as_ref(), c.as_ref(), "")
-        } else {
-            (peer, "", key, token)
-        };
-        let (rendezvous_server, servers, contained) = if other_server.is_empty() {
-            crate::get_rendezvous_server(1_000).await
-        } else {
-            if other_server == PUBLIC_SERVER {
-                (
-                    check_port(RENDEZVOUS_SERVERS[0], RENDEZVOUS_PORT),
-                    RENDEZVOUS_SERVERS[1..]
-                        .iter()
-                        .map(|x| x.to_string())
-                        .collect(),
-                    true,
-                )
-            } else {
-                (check_port(other_server, RENDEZVOUS_PORT), Vec::new(), true)
-            }
-        };
 
         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
         // be used, so probing v6 reachability is wasted work on every such connection.
@@ -1746,6 +1800,107 @@ impl Client {
         }
         log::debug!("{} punch secure_connection ok", punch_type);
         Ok((conn, direct, pk, kcp, typ))
+    }
+
+    /// 向自建/默认 hbbs 轻量查询目标设备的官方签名公钥 `SignedIdPk`（无需改动 hbbs 服务端）。
+    /// 仅提取 hbbs 返回的 `PunchHoleResponse.pk` 或 `RelayResponse.pk` 供嵌入式 P2P 隧道做双层端到端加密握手，
+    /// 不实际建立任何公网中继流量连接。
+    async fn fetch_peer_signed_pk_from_hbbs(
+        peer: &str,
+        key: &str,
+        token: &str,
+        conn_type: ConnType,
+        switch_code: String,
+        rendezvous_server: &str,
+        servers: &[String],
+    ) -> ResultType<Vec<u8>> {
+        const HBBS_CONNECT_TIMEOUT_MS: u64 = 3_000;
+        const HBBS_REPLY_TIMEOUT_MS: u64 = 3_500;
+
+        let mut socket = connect_tcp(rendezvous_server, HBBS_CONNECT_TIMEOUT_MS).await;
+        if socket.is_err() && !servers.is_empty() {
+            for server in servers {
+                let server = check_port(server.clone(), RENDEZVOUS_PORT);
+                socket = connect_tcp(&*server, HBBS_CONNECT_TIMEOUT_MS).await;
+                if socket.is_ok() {
+                    break;
+                }
+            }
+        }
+        let mut socket = socket?;
+
+        let legacy_secure = !key.is_empty() && (!token.is_empty() || !switch_code.is_empty());
+        if legacy_secure {
+            secure_tcp(&mut socket, key)
+                .await
+                .map_err(|e| anyhow!("Failed to secure tcp for hbbs pk lookup: {}", e))?;
+        }
+
+        let mut msg_out = RendezvousMessage::new();
+        msg_out.set_punch_hole_request(PunchHoleRequest {
+            id: peer.to_owned(),
+            token: token.to_owned(),
+            nat_type: NatType::ASYMMETRIC.into(),
+            licence_key: key.to_owned(),
+            conn_type: conn_type.into(),
+            version: crate::VERSION.to_owned(),
+            udp_port: 0,
+            force_relay: false,
+            switch_code,
+            ..Default::default()
+        });
+        socket.send(&msg_out).await?;
+
+        let deadline = Instant::now() + Duration::from_millis(HBBS_REPLY_TIMEOUT_MS);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!("等待 hbbs 返回对端签名公钥超时");
+            }
+            let timeout_ms = remaining.as_millis().clamp(1, u64::MAX as u128) as u64;
+            let Some(msg_in) =
+                crate::get_next_nonkeyexchange_msg(&mut socket, Some(timeout_ms)).await
+            else {
+                bail!("hbbs 连接中断，未收到对端签名公钥");
+            };
+            match msg_in.union {
+                Some(rendezvous_message::Union::PunchHoleResponse(ph)) => {
+                    if ph.socket_addr.is_empty() {
+                        if !ph.other_failure.is_empty() {
+                            bail!(ph.other_failure);
+                        }
+                        match ph.failure.enum_value() {
+                            Ok(punch_hole_response::Failure::ID_NOT_EXIST) => {
+                                bail!("ID does not exist");
+                            }
+                            Ok(punch_hole_response::Failure::OFFLINE) => {
+                                bail!("Remote desktop is offline");
+                            }
+                            Ok(punch_hole_response::Failure::LICENSE_MISMATCH) => {
+                                bail!("Key mismatch");
+                            }
+                            Ok(punch_hole_response::Failure::LICENSE_OVERUSE) => {
+                                bail!("Key overuse");
+                            }
+                            _ => bail!("hbbs punch hole failure"),
+                        }
+                    }
+                    let pk = ph.pk.to_vec();
+                    if pk.is_empty() {
+                        bail!("hbbs PunchHoleResponse 未包含签名公钥");
+                    }
+                    return Ok(pk);
+                }
+                Some(rendezvous_message::Union::RelayResponse(rr)) => {
+                    let pk = rr.pk().to_vec();
+                    if pk.is_empty() {
+                        bail!("hbbs RelayResponse 未包含签名公钥");
+                    }
+                    return Ok(pk);
+                }
+                _ => continue,
+            }
+        }
     }
 
     /// Establish secure connection with the server.
@@ -6062,5 +6217,122 @@ mod kx_tests {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
+    }
+
+    #[tokio::test]
+    async fn test_p2p_hbbs_signed_pk_lookup_and_e2e_secure_handshake() {
+        // 模拟自建 hbbs 返回携带 SignedIdPk 的 PunchHoleResponse，并验证能与受控端完成完整绿盾牌端到端握手
+        let (rs_pk, rs_sk) = sign::gen_keypair();
+        let (peer_host, expected_signed_pk, seen) =
+            controlled_stub(KX_VERSION_LATEST, None, rs_sk).await;
+
+        let hbbs_listener = hbb_common::tcp::new_listener("127.0.0.1:0", false)
+            .await
+            .unwrap();
+        let hbbs_addr = hbbs_listener.local_addr().unwrap().to_string();
+        let pk_for_hbbs = expected_signed_pk.clone();
+        tokio::spawn(async move {
+            let (raw, addr) = hbbs_listener.accept().await.unwrap();
+            let mut s = FramedStream::from(raw, addr);
+            let req_bytes = s.next().await.unwrap().unwrap();
+            let req = RendezvousMessage::parse_from_bytes(&req_bytes).unwrap();
+            assert!(matches!(
+                req.union,
+                Some(rendezvous_message::Union::PunchHoleRequest(_))
+            ));
+            let mut resp = RendezvousMessage::new();
+            resp.set_punch_hole_response(PunchHoleResponse {
+                socket_addr: AddrMangle::encode(addr).into(),
+                pk: pk_for_hbbs.into(),
+                ..Default::default()
+            });
+            s.send(&resp).await.unwrap();
+        });
+
+        let fetched_pk = Client::fetch_peer_signed_pk_from_hbbs(
+            PEER_ID,
+            &crate::encode64(rs_pk.0),
+            "",
+            ConnType::DEFAULT_CONN,
+            String::new(),
+            &hbbs_addr,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(fetched_pk, expected_signed_pk);
+
+        let mut conn = connect_tcp(peer_host, 3000).await.unwrap();
+        let verified_pk =
+            Client::secure_connection(PEER_ID, fetched_pk, &crate::encode64(rs_pk.0), &mut conn)
+                .await
+                .unwrap();
+        assert!(verified_pk.is_some() && conn.is_secured());
+        conn.send(&test_delay(1)).await.unwrap();
+        let decrypted = matches!(conn.next().await, Some(Ok(b)) if delay_in(&b) == Some(2));
+        let stub_seen = seen.await.unwrap();
+        assert!(stub_seen.decrypted && decrypted);
+    }
+
+    #[tokio::test]
+    async fn test_p2p_hbbs_signed_pk_lookup_supports_relay_resp_and_rejects_key_mismatch() {
+        // 1. 验证 hbbs 返回 RelayResponse 时同样能提取签名公钥
+        let expected_pk = vec![7u8; 64];
+        let listener_ok = hbb_common::tcp::new_listener("127.0.0.1:0", false)
+            .await
+            .unwrap();
+        let addr_ok = listener_ok.local_addr().unwrap().to_string();
+        let pk_clone = expected_pk.clone();
+        tokio::spawn(async move {
+            let (raw, addr) = listener_ok.accept().await.unwrap();
+            let mut s = FramedStream::from(raw, addr);
+            let _ = s.next().await;
+            let mut rr = RelayResponse::default();
+            rr.set_pk(pk_clone.into());
+            let mut resp = RendezvousMessage::new();
+            resp.set_relay_response(rr);
+            s.send(&resp).await.unwrap();
+        });
+        let got = Client::fetch_peer_signed_pk_from_hbbs(
+            PEER_ID,
+            "",
+            "",
+            ConnType::DEFAULT_CONN,
+            String::new(),
+            &addr_ok,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, expected_pk);
+
+        // 2. 验证 hbbs 返回 Key mismatch 时明确报错拒绝，绝不静默降级
+        let listener_err = hbb_common::tcp::new_listener("127.0.0.1:0", false)
+            .await
+            .unwrap();
+        let addr_err = listener_err.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (raw, addr) = listener_err.accept().await.unwrap();
+            let mut s = FramedStream::from(raw, addr);
+            let _ = s.next().await;
+            let mut resp = RendezvousMessage::new();
+            resp.set_punch_hole_response(PunchHoleResponse {
+                failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
+                ..Default::default()
+            });
+            s.send(&resp).await.unwrap();
+        });
+        let err = Client::fetch_peer_signed_pk_from_hbbs(
+            PEER_ID,
+            "bad-key",
+            "",
+            ConnType::DEFAULT_CONN,
+            String::new(),
+            &addr_err,
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Key mismatch"));
     }
 }

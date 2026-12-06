@@ -1573,7 +1573,7 @@ async fn p2p_local_server(server: ServerPtr) {
             let local_addr = stream
                 .local_addr()
                 .unwrap_or(Config::get_any_listen_addr(true));
-            log::info!("收到嵌入式 P2P 入站连接: {}", addr);
+            log::info!("收到嵌入式 P2P 入站连接（启用原生端到端公钥握手）: {}", addr);
             let server = server.clone();
             tokio::spawn(async move {
                 allow_err!(
@@ -1581,7 +1581,7 @@ async fn p2p_local_server(server: ServerPtr) {
                         server,
                         hbb_common::Stream::from(stream, local_addr),
                         addr,
-                        false,
+                        true,
                         ConnectionMeta::default(),
                     )
                     .await
