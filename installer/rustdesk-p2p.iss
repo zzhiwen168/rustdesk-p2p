@@ -16,7 +16,7 @@
 ;      单次 `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` 原子替换（失败保留旧配置并经 `GetCustomSetupExitCode` 返回 1603）。
 
 #define MyAppName "RustDesk P2P 增强版"
-#define MyAppVersion "1.5.3-p2p.2"
+#define MyAppVersion "1.5.3-p2p.3"
 #define MyAppPublisher "RustDesk P2P 社区优化版"
 #define MyAppExeName "RustDesk.exe"
 #define ProductMarker ".rustdesk-p2p-app.marker"

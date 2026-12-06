@@ -217,12 +217,17 @@ jobs:
         run: |
           $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
 
-      - name: Build RustDesk Windows x64 and bundle verified P2P DLL
+      - name: Add MSBuild to PATH (for official WindowInjection.dll)
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
+
+      - name: Build RustDesk Windows x64 and bundle verified P2P DLL & official assets
         shell: pwsh
         run: |
           python .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
           if ($LASTEXITCODE -ne 0) { throw "RustDesk 客户端构建失败" }
           Move-Item ./flutter/build/windows/x64/runner/Release ./rustdesk-out
+
+          # 1. 官方虚拟显示器驱动 usbmmidd_v2（严格 SHA-256 校验）
           Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
           if ((Get-FileHash usbmmidd_v2.zip -Algorithm SHA256).Hash -ne '629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51') {
             throw "usbmmidd_v2.zip SHA256 校验失败"
@@ -231,6 +236,32 @@ jobs:
           Remove-Item -Path usbmmidd_v2\Win32 -Recurse -Force -ErrorAction SilentlyContinue
           Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat" -Force -ErrorAction SilentlyContinue
           Move-Item -Force .\usbmmidd_v2 ./rustdesk-out/usbmmidd_v2
+
+          # 2. 官方远程打印驱动与适配器（严格 SHA-256 校验，与官方 flutter-build.yml 1:1 一致）
+          Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/rustdesk_printer_driver_v4-1.4.zip -OutFile rustdesk_printer_driver_v4-1.4.zip
+          Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/printer_driver_adapter.zip -OutFile printer_driver_adapter.zip
+          if ((Get-FileHash rustdesk_printer_driver_v4-1.4.zip -Algorithm SHA256).Hash -ne 'c4cf4d3b48c4d9079b243edc43bb1db03b076282bc259c9f49883e9db20fa8b5') {
+            throw "rustdesk_printer_driver_v4-1.4.zip SHA256 校验失败"
+          }
+          if ((Get-FileHash printer_driver_adapter.zip -Algorithm SHA256).Hash -ne 'e90e5d52c8807b4c6293c78a52479338715e0bf396b1b34802777b8c452e6781') {
+            throw "printer_driver_adapter.zip SHA256 校验失败"
+          }
+          Expand-Archive rustdesk_printer_driver_v4-1.4.zip -DestinationPath . -Force
+          New-Item -ItemType Directory -Force -Path "./rustdesk-out/drivers" | Out-Null
+          Move-Item -Force .\rustdesk_printer_driver_v4-1.4 ./rustdesk-out/drivers/RustDeskPrinterDriver
+          Expand-Archive printer_driver_adapter.zip -DestinationPath . -Force
+          Move-Item -Force .\printer_driver_adapter.dll ./rustdesk-out/printer_driver_adapter.dll
+
+          # 3. 官方隐私模式置顶组件 WindowInjection.dll（锁定官方 commit）
+          git clone https://github.com/rustdesk-org/RustDeskTempTopMostWindow RustDeskTempTopMostWindow
+          Push-Location RustDeskTempTopMostWindow
+          git checkout ecd8d6a139eee76845ea66423fb739af450fda90
+          msbuild WindowInjection/WindowInjection.vcxproj -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "WindowInjection.dll 编译失败" }
+          Pop-Location
+          Copy-Item "./RustDeskTempTopMostWindow/WindowInjection/x64/Release/WindowInjection.dll" "./rustdesk-out/WindowInjection.dll" -Force
+
+          # 4. 打包已通过离线安全校验的嵌入式 P2P 内核动态库
           if (-not (Test-Path "dist-p2p/rustdesk_p2p.dll")) {
             throw "缺失已编译的 dist-p2p/rustdesk_p2p.dll，禁止产出不完整安装包"
           }
@@ -243,6 +274,34 @@ jobs:
           Write-Host "打包终检 rustdesk_p2p.dll SHA256=$dstHash"
           python -O "rustdesk_p2p/verify_dll_ffi.py" --dll "./rustdesk-out/rustdesk_p2p.dll" --offline-only
           if ($LASTEXITCODE -ne 0) { throw "打包目录中的 rustdesk_p2p.dll 终检失败" }
+
+          # 5. 强制校验 Flutter 图标/界面资产与官方运行组件完整性（杜绝缺失 SVG 导致空按钮方块）
+          $svgFiles = Get-ChildItem "./rustdesk-out/data/flutter_assets/assets" -Filter "*.svg" -ErrorAction SilentlyContinue
+          Write-Host ("Flutter 打包资产校验: SVG 图标数量 = {0}" -f $svgFiles.Count)
+          if ($svgFiles.Count -lt 50) {
+            throw ("Flutter SVG 图标资源缺失（期望 >= 50，实际仅 {0}），中止打包！" -f $svgFiles.Count)
+          }
+          $requiredAssets = @(
+            "./rustdesk-out/data/flutter_assets/assets/actions.svg",
+            "./rustdesk-out/data/flutter_assets/assets/chat.svg",
+            "./rustdesk-out/data/flutter_assets/assets/display.svg",
+            "./rustdesk-out/data/flutter_assets/assets/file_transfer.svg",
+            "./rustdesk-out/data/flutter_assets/assets/fullscreen.svg",
+            "./rustdesk-out/data/flutter_assets/assets/keyboard_mouse.svg",
+            "./rustdesk-out/data/flutter_assets/assets/secure.svg",
+            "./rustdesk-out/data/flutter_assets/assets/close.svg",
+            "./rustdesk-out/printer_driver_adapter.dll",
+            "./rustdesk-out/WindowInjection.dll",
+            "./rustdesk-out/drivers/RustDeskPrinterDriver",
+            "./rustdesk-out/usbmmidd_v2",
+            "./rustdesk-out/rustdesk_p2p.dll"
+          )
+          foreach ($req in $requiredAssets) {
+            if (-not (Test-Path $req)) {
+              throw "缺失关键运行组件或界面资产: $req"
+            }
+          }
+          Write-Host "全部界面 SVG 图标与官方功能组件完整性校验通过！"
 
       - name: Run RustDesk core unit tests (including video_qos & p2p_bridge)
         shell: bash

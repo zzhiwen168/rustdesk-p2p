@@ -14,7 +14,7 @@ on:
       release_tag:
         description: "Release 标签名（例如 v1.5.3-p2p.1）"
         required: true
-        default: "v1.5.3-p2p.2"
+        default: "v1.5.3-p2p.3"
       run_id:
         description: "指定已成功的 Build Run ID（留空则自动查找最近一次成功的构建）"
         required: false
