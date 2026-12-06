@@ -321,7 +321,10 @@ impl RendezvousMediator {
         }
         crate::hbbs_http::sync::start();
         #[cfg(target_os = "windows")]
-        if crate::platform::is_installed() && crate::is_server() {
+        if crate::platform::is_installed()
+            && crate::is_server()
+            && !crate::p2p_bridge::has_embedded_p2p_dll()
+        {
             crate::updater::start_auto_update();
         }
         check_zombie();
@@ -1506,11 +1509,17 @@ async fn p2p_local_server(server: ServerPtr) {
         if !option2bool("stop-service", &Config::get_option("stop-service"))
             && !Config::get_id().trim().is_empty()
         {
-            let started = tokio::task::spawn_blocking(move || {
+            let started = match tokio::task::spawn_blocking(move || {
                 crate::p2p_bridge::start_host_bridge(local_port)
             })
             .await
-            .unwrap_or(false);
+            {
+                Ok(ok) => ok,
+                Err(err) => {
+                    log::error!("启动嵌入式 P2P 受控端桥接任务异常中止: {}", err);
+                    false
+                }
+            };
             if started {
                 break;
             }
@@ -1528,9 +1537,13 @@ async fn p2p_local_server(server: ServerPtr) {
         if option2bool("stop-service", &Config::get_option("stop-service")) {
             // 受控端停服时同步关闭嵌入式 P2P 虚拟监听 21118；仅在确认 stop 返回 true 时才标记已暂停，失败持续重试
             if !bridge_paused {
-                let stopped = tokio::task::spawn_blocking(crate::p2p_bridge::stop)
-                    .await
-                    .unwrap_or(false);
+                let stopped = match tokio::task::spawn_blocking(crate::p2p_bridge::stop).await {
+                    Ok(ok) => ok,
+                    Err(err) => {
+                        log::error!("停止嵌入式 P2P 引擎任务异常中止: {}", err);
+                        false
+                    }
+                };
                 if stopped {
                     bridge_paused = true;
                 }
@@ -1540,11 +1553,17 @@ async fn p2p_local_server(server: ServerPtr) {
         }
         if bridge_paused {
             // 仅在服务恢复且本地监听已处于活跃状态时，在阻塞线程池重新拉起虚拟 21118 桥接
-            let started = tokio::task::spawn_blocking(move || {
+            let started = match tokio::task::spawn_blocking(move || {
                 crate::p2p_bridge::start_host_bridge(local_port)
             })
             .await
-            .unwrap_or(false);
+            {
+                Ok(ok) => ok,
+                Err(err) => {
+                    log::error!("启动嵌入式 P2P 受控端桥接任务异常中止: {}", err);
+                    false
+                }
+            };
             if started {
                 bridge_paused = false;
             }

@@ -16,10 +16,13 @@
 ;      单次 `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` 原子替换（失败保留旧配置并经 `GetCustomSetupExitCode` 返回 1603）。
 
 #define MyAppName "RustDesk P2P 增强版"
-#define MyAppVersion "1.5.3-p2p.1"
+#define MyAppVersion "1.5.3-p2p.2"
 #define MyAppPublisher "RustDesk P2P 社区优化版"
 #define MyAppExeName "RustDesk.exe"
 #define ProductMarker ".rustdesk-p2p-app.marker"
+#ifndef MyBuildDate
+  #define MyBuildDate "2026-12-06 00:00"
+#endif
 
 [Setup]
 AppId={{8D6B4F10-4E37-49A2-9F0E-5B7C1A208E91}
@@ -49,6 +52,7 @@ Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："
+Name: "installservice"; Description: "注册为 Windows 系统服务（推荐：消除“未安装”提示并支持 UAC/管理员窗口控制）"; GroupDescription: "系统集成："
 
 [Dirs]
 Name: "{app}"
@@ -62,9 +66,10 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment:
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "启动 RustDesk P2P 增强版（内置 EasyTier P2P 穿透）"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "启动 RustDesk P2P 增强版（内置 EasyTier P2P 穿透）"; Tasks: desktopicon
+Name: "{commonstartup}\RustDesk Tray"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--tray"; Comment: "RustDesk P2P 系统托盘"; Tasks: installservice
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallDelete]
 Type: files; Name: "{app}\{#ProductMarker}"
@@ -878,6 +883,78 @@ begin
   end;
 end;
 
+function ExtractExePathFromImagePath(const RawImagePath: string): string;
+var
+  S: string;
+  P: Integer;
+begin
+  Result := '';
+  S := Trim(RawImagePath);
+  if S = '' then
+    Exit;
+  if S[1] = '"' then
+  begin
+    Delete(S, 1, 1);
+    P := Pos('"', S);
+    if P > 1 then
+      Result := Trim(Copy(S, 1, P - 1));
+  end
+  else
+  begin
+    P := Pos(' ', S);
+    if P > 1 then
+      Result := Trim(Copy(S, 1, P - 1))
+    else
+      Result := S;
+  end;
+end;
+
+function IsServiceOwnedByDir(const AppDir: string): Boolean;
+var
+  ImagePath, ExePath, ExpectedExe: string;
+begin
+  Result := False;
+  if not RegQueryStringValue(HKLM64, 'SYSTEM\CurrentControlSet\Services\RustDesk', 'ImagePath', ImagePath) then
+    Exit;
+  ExePath := NormalizeFullPath(ExtractExePathFromImagePath(ImagePath));
+  ExpectedExe := NormalizeFullPath(AddBackslash(AppDir) + '{#MyAppExeName}');
+  Result := (ExePath <> '') and (CompareText(ExePath, ExpectedExe) = 0);
+end;
+
+function HasOtherActiveRustDeskService(const AppDir: string; var OtherExePath: string): Boolean;
+var
+  ImagePath, ExePath, ExpectedExe: string;
+begin
+  Result := False;
+  OtherExePath := '';
+  if not RegQueryStringValue(HKLM64, 'SYSTEM\CurrentControlSet\Services\RustDesk', 'ImagePath', ImagePath) then
+    Exit;
+  ExePath := NormalizeFullPath(ExtractExePathFromImagePath(ImagePath));
+  ExpectedExe := NormalizeFullPath(AddBackslash(AppDir) + '{#MyAppExeName}');
+  if (ExePath <> '') and (CompareText(ExePath, ExpectedExe) <> 0) and FileExists(ExePath) then
+  begin
+    OtherExePath := ExePath;
+    Result := True;
+  end;
+end;
+
+procedure StopRustDeskServiceAndWait(const MaxWaitMs: Integer);
+var
+  ResultCode, Waited: Integer;
+  ScPath: string;
+begin
+  ScPath := ExpandConstant('{sys}\sc.exe');
+  Exec(ScPath, 'stop RustDesk', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Waited := 0;
+  while Waited < MaxWaitMs do
+  begin
+    Sleep(300);
+    Waited := Waited + 300;
+    if Waited >= 1800 then
+      Break;
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): string;
 var
   TargetDir, ExpectedDir, CfgDir, AppDirSddl, AppFileSddl, CfgDirSddl, CfgFileSddl: string;
@@ -919,6 +996,9 @@ begin
       Result := '目标目录非空且不属于 RustDesk P2P 增强版，已拒绝覆盖：' + TargetDir;
       Exit;
     end;
+    // 覆盖升级时若旧服务指向本安装目录，先平滑停止服务避免 DLL/EXE 文件占用
+    if IsServiceOwnedByDir(TargetDir) then
+      StopRustDeskServiceAndWait(6000);
   end;
 
   // 明确解析 GUI 授权策略：/CLEARGUISID=1 清除，/GUISID= 设置并验账户类型，静默省略则保留既有已验证授权
@@ -1058,6 +1138,102 @@ begin
   Result := True;
 end;
 
+procedure SafeCopySingleConfigIfMissing(const SrcDir, DstDir, FileName: string);
+var
+  SrcPath, DstPath: string;
+  H: THandle;
+begin
+  SrcPath := AddBackslash(SrcDir) + FileName;
+  DstPath := AddBackslash(DstDir) + FileName;
+  if FileExists(DstPath) or (not FileExists(SrcPath)) then
+    Exit;
+  // 校验源文件非重解析点且无多硬链接，防止符号链接跟随读取任意敏感文件
+  H := OpenSafeHandle(SrcPath, RD_READ_CONTROL, False);
+  if H = RD_INVALID_HANDLE_VALUE then
+    Exit;
+  CloseHandle(H);
+  FileCopy(SrcPath, DstPath, True);
+end;
+
+procedure MigrateUserConfigToServiceIfMissing;
+var
+  UserCfgDir, SvcCfgDir: string;
+  H: THandle;
+begin
+  UserCfgDir := NormalizeFullPath(ExpandConstant('{userappdata}\RustDesk\config'));
+  SvcCfgDir := NormalizeFullPath(ExpandConstant('{win}\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config'));
+  if (UserCfgDir = '') or (SvcCfgDir = '') then
+    Exit;
+  if FileExists(AddBackslash(SvcCfgDir) + 'RustDesk.toml') then
+    Exit;
+  if not FileExists(AddBackslash(UserCfgDir) + 'RustDesk.toml') then
+    Exit;
+  if not ForceDirectories(SvcCfgDir) then
+    Exit;
+  H := OpenSafeHandle(SvcCfgDir, RD_READ_CONTROL, True);
+  if H = RD_INVALID_HANDLE_VALUE then
+    Exit;
+  CloseHandle(H);
+  SafeCopySingleConfigIfMissing(UserCfgDir, SvcCfgDir, 'RustDesk.toml');
+  SafeCopySingleConfigIfMissing(UserCfgDir, SvcCfgDir, 'RustDesk2.toml');
+end;
+
+procedure RegisterRustDeskSystemService(const AppDir: string);
+var
+  OtherExe, ExePath, CleanDir, ScPath, NetshPath: string;
+  ResultCode: Integer;
+begin
+  CleanDir := RemoveBackslashUnlessRoot(NormalizeFullPath(AppDir));
+  ExePath := AddBackslash(CleanDir) + '{#MyAppExeName}';
+
+  if HasOtherActiveRustDeskService(CleanDir, OtherExe) then
+  begin
+    if WizardSilent then
+      Exit;
+    if MsgBox(
+      '检测到系统中已存在另一版本的 RustDesk 系统服务：' + #13#10 + OtherExe + #13#10 + #13#10 +
+      '是否将其切换为当前安装的 RustDesk P2P 增强版系统服务？' + #13#10 +
+      '（选“是”将由增强版提供 UAC/锁屏控制并消除“未安装”提示；选“否”将保持原服务不变）',
+      mbConfirmation, MB_YESNO) <> IDYES then
+      Exit;
+  end;
+
+  // 1. 写入 RustDesk 1.5.3 优先识别的安装状态键（不覆盖官方 Uninstall 键），消除“未安装/低版本”提示
+  RegWriteStringValue(HKLM64, 'SOFTWARE\RustDesk\InstallState\RustDesk', 'InstallLocation', CleanDir);
+  RegWriteStringValue(HKLM64, 'SOFTWARE\RustDesk\InstallState\RustDesk', 'BuildDate', '{#MyBuildDate}');
+  RegWriteStringValue(HKLM64, 'SOFTWARE\RustDesk\InstallState\RustDesk', 'DisplayVersion', '{#MyAppVersion}');
+  RegWriteStringValue(HKLM64, 'SOFTWARE\RustDesk\InstallState\RustDesk', 'Version', '1.5.3');
+  RegWriteStringValue(HKLM64, 'SOFTWARE\RustDesk\InstallState\RustDesk', 'ManagedBy', 'rustdesk-p2p');
+
+  // 2. 允许远控发送 Ctrl+Alt+Del (SAS)
+  RegWriteDWordValue(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System', 'SoftwareSASGeneration', 1);
+
+  // 3. 若服务配置尚不存在，安全继承当前用户既有 RustDesk ID 与自建服务器设置
+  MigrateUserConfigToServiceIfMissing;
+
+  // 4. 停止旧/残留同名服务并注册、启动指向当前增强版的 SYSTEM 系统服务
+  ScPath := ExpandConstant('{sys}\sc.exe');
+  StopRustDeskServiceAndWait(4000);
+  Exec(ScPath, 'delete RustDesk', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(500);
+  Exec(
+    ScPath,
+    'create RustDesk binPath= "\"' + ExePath + '\" --service" start= auto DisplayName= "RustDesk Service"',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ResultCode
+  );
+  Exec(ScPath, 'failure RustDesk reset= 86400 actions= restart/5000/restart/5000/restart/5000', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ScPath, 'start RustDesk', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+  // 5. 配置 Windows 防火墙放行规则
+  NetshPath := ExpandConstant('{sys}\netsh.exe');
+  Exec(NetshPath, 'advfirewall firewall delete rule name="RustDesk Service"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(NetshPath, 'advfirewall firewall add rule name="RustDesk Service" dir=in action=allow program="' + ExePath + '" enable=yes', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(NetshPath, 'advfirewall firewall add rule name="RustDesk Service" dir=out action=allow program="' + ExePath + '" enable=yes', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Anchor, NetName, NetSecret, CfgDir, CfgPath, MarkerPath, AppFileSddl, CfgFileSddl, JsonText: string;
@@ -1099,7 +1275,40 @@ begin
         SetupFailedExitCode := 1603;
         if not WizardSilent then
           MsgBox('写入产品归属标记文件失败：' + MarkerPath, mbError, MB_OK);
+      end
+      else if WizardIsTaskSelected('installservice') then
+      begin
+        RegisterRustDeskSystemService(ExpandConstant('{app}'));
       end;
+    end;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  AppDir, CleanDir, RegLoc, ScPath, NetshPath: string;
+  ResultCode: Integer;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    AppDir := ExpandConstant('{app}');
+    CleanDir := RemoveBackslashUnlessRoot(NormalizeFullPath(AppDir));
+
+    // 仅当系统服务确实指向本安装目录时才停止并删除，绝不误删用户独立安装的其他官方版本
+    if IsServiceOwnedByDir(CleanDir) then
+    begin
+      ScPath := ExpandConstant('{sys}\sc.exe');
+      NetshPath := ExpandConstant('{sys}\netsh.exe');
+      StopRustDeskServiceAndWait(5000);
+      Exec(ScPath, 'delete RustDesk', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Exec(NetshPath, 'advfirewall firewall delete rule name="RustDesk Service"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
+
+    // 仅当 InstallState 指向本安装目录时才清理
+    if RegQueryStringValue(HKLM64, 'SOFTWARE\RustDesk\InstallState\RustDesk', 'InstallLocation', RegLoc) then
+    begin
+      if CompareText(RemoveBackslashUnlessRoot(NormalizeFullPath(RegLoc)), CleanDir) = 0 then
+        RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\RustDesk\InstallState\RustDesk');
     end;
   end;
 end;

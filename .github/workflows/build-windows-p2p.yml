@@ -257,7 +257,12 @@ jobs:
           if (-not (Test-Path $iscc)) {
             throw "Windows Runner 未找到 Inno Setup 6: $iscc"
           }
-          & $iscc ".\installer\rustdesk-p2p.iss"
+          $buildDate = (& ".\rustdesk-out\RustDesk.exe" --build-date | Out-String).Trim()
+          if ([string]::IsNullOrWhiteSpace($buildDate)) {
+            $buildDate = (Get-Date -Format "yyyy-MM-dd HH:mm")
+          }
+          Write-Host "已获取 RustDesk BUILD_DATE=$buildDate"
+          & $iscc "/DMyBuildDate=$buildDate" ".\installer\rustdesk-p2p.iss"
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup 打包失败" }
           $expectedExe = ".\dist-installer\RustDesk-P2P-1.5.3-x64-Setup.exe"
           if (-not (Test-Path $expectedExe)) {

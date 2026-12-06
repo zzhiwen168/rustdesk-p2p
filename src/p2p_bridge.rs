@@ -30,7 +30,7 @@ use std::{
 };
 
 use hbb_common::{
-    config::{option2bool, Config},
+    config::Config,
     libloading::{Library, Symbol},
     log, serde_json,
 };
@@ -870,11 +870,34 @@ fn read_local_p2p_file_config(require_admin_for_role: bool) -> LocalConfigLoad {
     LocalConfigLoad::NotConfigured
 }
 
+/// 解析 `disable-embedded-p2p` 配置值：仅当显式设为 `Y` / `true` / `1` 时禁用，
+/// 留空或设为 `N` / `false` / `0` 均默认启用（避免上游 `option2bool` 对未知键默认返回 true 的反转陷阱）。
+fn is_disable_option_active(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.eq_ignore_ascii_case("Y") || trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+}
+
 pub fn is_enabled() -> bool {
-    !option2bool(
-        "disable-embedded-p2p",
-        &Config::get_option("disable-embedded-p2p"),
-    )
+    !is_disable_option_active(&Config::get_option("disable-embedded-p2p"))
+}
+
+/// 检测当前程序目录是否携带嵌入式 P2P 动态库（用于防止官方原版自动更新覆盖增强版）
+pub fn has_embedded_p2p_dll() -> bool {
+    #[cfg(target_os = "windows")]
+    let file_name = "rustdesk_p2p.dll";
+    #[cfg(target_os = "linux")]
+    let file_name = "librustdesk_p2p.so";
+    #[cfg(target_os = "macos")]
+    let file_name = "librustdesk_p2p.dylib";
+
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    let candidate = dir.join(file_name);
+    candidate.is_file() && !has_reparse_point_in_chain(&candidate)
 }
 
 fn resolve_anchor_peers(file_cfg: Option<&serde_json::Value>) -> Vec<String> {
@@ -1212,5 +1235,45 @@ pub fn stop() -> bool {
             take_last_error(dll)
         );
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_p2p_enabled_by_default_and_disabled_only_explicitly() {
+        // 未配置或显式设为 N/false/0 时必须默认启用，防止 option2bool 默认 true 反转陷阱复发
+        assert!(!is_disable_option_active(""));
+        assert!(!is_disable_option_active("   "));
+        assert!(!is_disable_option_active("N"));
+        assert!(!is_disable_option_active("n"));
+        assert!(!is_disable_option_active("0"));
+        assert!(!is_disable_option_active("false"));
+
+        // 仅显式禁用值才关闭嵌入式 P2P
+        assert!(is_disable_option_active("Y"));
+        assert!(is_disable_option_active("y"));
+        assert!(is_disable_option_active(" 1 "));
+        assert!(is_disable_option_active("true"));
+        assert!(is_disable_option_active("TRUE"));
+    }
+
+    #[test]
+    fn resolve_network_credentials_enforces_min_secret_length() {
+        let short = serde_json::json!({
+            "network_name": "demo-mesh",
+            "network_secret": "too-short"
+        });
+        assert!(resolve_network_credentials(Some(&short)).is_none());
+
+        let valid = serde_json::json!({
+            "network_name": "demo-mesh",
+            "network_secret": "0123456789abcdef"
+        });
+        let (name, secret) = resolve_network_credentials(Some(&valid)).expect("valid creds");
+        assert_eq!(name, "demo-mesh");
+        assert_eq!(secret, "0123456789abcdef");
     }
 }
