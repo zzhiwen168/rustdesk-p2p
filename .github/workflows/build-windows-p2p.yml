@@ -248,7 +248,7 @@ jobs:
         shell: bash
         run: |
           FEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec --vram --print-features)
-          cargo test --locked --release --lib --features "$FEATURES"
+          cargo test --locked --release --lib --features "$FEATURES" -- --test-threads=1
 
       - name: Build standard Windows Installer EXE (Inno Setup 6)
         shell: pwsh
