@@ -1083,6 +1083,11 @@ fn last_activity_elapsed() -> Duration {
         .unwrap_or(Duration::ZERO)
 }
 
+fn feed_length_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
 /// 使用带显式长度前缀的 SHA-256 编码计算当前生效 P2P 配置摘要（仅用于检测配置热更新，绝不输出到日志）
 fn compute_config_digest(
     raw_id: &str,
@@ -1091,17 +1096,13 @@ fn compute_config_digest(
     net_secret: &str,
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    let mut feed = |bytes: &[u8]| {
-        hasher.update((bytes.len() as u64).to_be_bytes());
-        hasher.update(bytes);
-    };
-    feed(raw_id.trim().as_bytes());
+    feed_length_prefixed(&mut hasher, raw_id.trim().as_bytes());
     hasher.update((anchors.len() as u64).to_be_bytes());
     for a in anchors {
-        feed(a.trim().as_bytes());
+        feed_length_prefixed(&mut hasher, a.trim().as_bytes());
     }
-    feed(net_name.trim().as_bytes());
-    feed(net_secret.trim().as_bytes());
+    feed_length_prefixed(&mut hasher, net_name.trim().as_bytes());
+    feed_length_prefixed(&mut hasher, net_secret.trim().as_bytes());
     hasher.finalize().into()
 }
 
