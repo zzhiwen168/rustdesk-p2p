@@ -359,6 +359,31 @@ jobs:
 
           sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
 
+          # 注入 Gradle 全局 init 脚本，将 repo.maven.apache.org 切换为 Google 官方 Maven Central 镜像，彻底规避 GitHub Runner 共享出口 HTTP 429 限流
+          mkdir -p "${HOME}/.gradle/init.d"
+          cat > "${HOME}/.gradle/init.d/00-google-maven-central-mirror.gradle" <<'GROOVY'
+          def GOOGLE_MIRROR = "https://maven-central.storage-download.googleapis.com/maven2/"
+          def patchRepos = { repos ->
+              repos.all { repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def u = repo.url.toString()
+                      if (u.startsWith("https://repo.maven.apache.org/maven2") ||
+                          u.startsWith("https://repo1.maven.org/maven2")) {
+                          repo.setUrl(GOOGLE_MIRROR)
+                      }
+                  }
+              }
+          }
+          gradle.settingsEvaluated { s ->
+              patchRepos(s.pluginManagement.repositories)
+              try { patchRepos(s.dependencyResolutionManagement.repositories) } catch (Throwable ignored) {}
+          }
+          gradle.allprojects { p ->
+              patchRepos(p.buildscript.repositories)
+              patchRepos(p.repositories)
+          }
+          GROOVY
+
           # 若仓库配置了持久化 Release 签名密钥则使用正式签名，否则回退 debug 签名（确保首次构建即可装机测试）
           if [[ -n "${ANDROID_SIGNING_KEY:-}" && -n "${ANDROID_ALIAS:-}" && -n "${ANDROID_KEY_STORE_PASSWORD:-}" && -n "${ANDROID_KEY_PASSWORD:-}" ]]; then
             echo "检测到持久化 ANDROID_SIGNING_KEY，使用正式 Release 证书签名。"
@@ -373,7 +398,17 @@ jobs:
           fi
 
           pushd flutter
-          flutter build apk --release --target-platform android-arm64 --split-per-abi
+          for attempt in 1 2 3; do
+            if flutter build apk --release --target-platform android-arm64 --split-per-abi; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "::error::flutter build apk 连续 3 次失败"
+              exit 1
+            fi
+            echo "::warning::flutter build apk 第 ${attempt} 次失败，等待 15 秒后重试..."
+            sleep 15
+          done
           popd
 
           mkdir -p dist-android
