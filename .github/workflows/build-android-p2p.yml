@@ -227,7 +227,9 @@ jobs:
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
           VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
         run: |
-          if ! ./flutter/build_android_deps.sh arm64-v8a; then
+          sed -i 's/\r$//' ./flutter/build_android_deps.sh ./flutter/ndk_arm64.sh
+          chmod +x ./flutter/build_android_deps.sh ./flutter/ndk_arm64.sh
+          if ! bash ./flutter/build_android_deps.sh arm64-v8a; then
             find "${VCPKG_ROOT}/" -name "*.log" | while read -r lf; do
               echo "=== $lf ==="
               cat "$lf"
@@ -327,7 +329,7 @@ jobs:
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
         run: |
           set -euo pipefail
-          ./flutter/ndk_arm64.sh
+          bash ./flutter/ndk_arm64.sh
           test -f ./target/aarch64-linux-android/release/liblibrustdesk.so
 
       - name: Assemble jniLibs and build Android ARM64 Release APK
