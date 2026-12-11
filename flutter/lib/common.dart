@@ -2963,13 +2963,33 @@ class ServerConfig {
   late String relayServer;
   late String apiServer;
   late String key;
+  /// 可选嵌入式 P2P 配置字段：`null` 表示未指定（导入官方配置串时保留本地已有值），空字符串表示显式清空
+  String? p2pAnchor;
+  String? p2pNetworkName;
+  String? p2pNetworkSecret;
 
-  ServerConfig(
-      {String? idServer, String? relayServer, String? apiServer, String? key}) {
+  ServerConfig({
+    String? idServer,
+    String? relayServer,
+    String? apiServer,
+    String? key,
+    this.p2pAnchor,
+    this.p2pNetworkName,
+    this.p2pNetworkSecret,
+  }) {
     this.idServer = idServer?.trim() ?? '';
     this.relayServer = relayServer?.trim() ?? '';
     this.apiServer = apiServer?.trim() ?? '';
     this.key = key?.trim() ?? '';
+    if (p2pAnchor != null) {
+      p2pAnchor = p2pAnchor!.trim();
+    }
+    if (p2pNetworkName != null) {
+      p2pNetworkName = p2pNetworkName!.trim();
+    }
+    if (p2pNetworkSecret != null) {
+      p2pNetworkSecret = p2pNetworkSecret!.trim();
+    }
   }
 
   /// decode from shared string (from user shared or rustdesk-server generated)
@@ -2989,17 +3009,45 @@ class ServerConfig {
     relayServer = json['relay'] ?? '';
     apiServer = json['api'] ?? '';
     key = json['key'] ?? '';
+    // 仅当导入串显式携带非空字符串字段时解析，官方旧格式串不含这些键，保持 null 以免误清空本机 P2P 密钥
+    p2pAnchor = _readNonEmptyString(json['p2p_anchor']);
+    p2pNetworkName = _readNonEmptyString(json['p2p_net']);
+    p2pNetworkSecret = _readNonEmptyString(json['p2p_sec']);
+  }
+
+  static String? _readNonEmptyString(dynamic raw) {
+    if (raw is String) {
+      final t = raw.trim();
+      if (t.isNotEmpty) {
+        return t;
+      }
+    }
+    return null;
   }
 
   /// encode to shared string
   /// also see [ServerConfig.decode]
-  String encode() {
+  String encode({bool includeP2p = false}) {
     Map<String, String> config = {};
     config['host'] = idServer.trim();
     config['relay'] = relayServer.trim();
     config['api'] = apiServer.trim();
     config['key'] = key.trim();
-    return base64UrlEncode(Uint8List.fromList(jsonEncode(config).codeUnits))
+    if (includeP2p) {
+      final anchor = p2pAnchor?.trim() ?? '';
+      final net = p2pNetworkName?.trim() ?? '';
+      final sec = p2pNetworkSecret?.trim() ?? '';
+      if (anchor.isNotEmpty) {
+        config['p2p_anchor'] = anchor;
+      }
+      if (net.isNotEmpty) {
+        config['p2p_net'] = net;
+      }
+      if (sec.isNotEmpty) {
+        config['p2p_sec'] = sec;
+      }
+    }
+    return base64UrlEncode(Uint8List.fromList(utf8.encode(jsonEncode(config))))
         .split('')
         .reversed
         .join();
@@ -3010,7 +3058,10 @@ class ServerConfig {
       : idServer = options['custom-rendezvous-server'] ?? "",
         relayServer = options['relay-server'] ?? "",
         apiServer = options['api-server'] ?? "",
-        key = options['key'] ?? "";
+        key = options['key'] ?? "",
+        p2pAnchor = (options['p2p-anchor-server'] ?? "").toString(),
+        p2pNetworkName = (options['p2p-network-name'] ?? "").toString(),
+        p2pNetworkSecret = (options['p2p-network-secret'] ?? "").toString();
 }
 
 Widget dialogButton(String text,
@@ -3589,7 +3640,8 @@ class _CountDownButtonState extends State<_CountDownButton> {
 }
 
 importConfig(List<TextEditingController>? controllers, List<RxString>? errMsgs,
-    String? text) {
+    String? text,
+    {List<TextEditingController>? p2pControllers}) {
   text = text?.trim();
   if (text != null && text.isNotEmpty) {
     try {
@@ -3598,7 +3650,8 @@ importConfig(List<TextEditingController>? controllers, List<RxString>? errMsgs,
         sc.relayServer = '';
       }
       if (sc.idServer.isNotEmpty) {
-        Future<bool> success = setServerConfig(controllers, errMsgs, sc);
+        Future<bool> success = setServerConfig(controllers, errMsgs, sc,
+            p2pControllers: p2pControllers);
         success.then((value) {
           if (value) {
             showToast(translate('Import server configuration successfully'));
@@ -3621,8 +3674,9 @@ importConfig(List<TextEditingController>? controllers, List<RxString>? errMsgs,
 Future<bool> setServerConfig(
   List<TextEditingController>? controllers,
   List<RxString>? errMsgs,
-  ServerConfig config,
-) async {
+  ServerConfig config, {
+  List<TextEditingController>? p2pControllers,
+}) async {
   String removeEndSlash(String input) {
     if (input.endsWith('/')) {
       return input.substring(0, input.length - 1);
@@ -3634,11 +3688,48 @@ Future<bool> setServerConfig(
   config.relayServer = removeEndSlash(config.relayServer.trim());
   config.apiServer = removeEndSlash(config.apiServer.trim());
   config.key = config.key.trim();
+  if (config.p2pAnchor != null) {
+    config.p2pAnchor = config.p2pAnchor!.trim();
+  }
+  if (config.p2pNetworkName != null) {
+    config.p2pNetworkName = config.p2pNetworkName!.trim();
+  }
+  if (config.p2pNetworkSecret != null) {
+    config.p2pNetworkSecret = config.p2pNetworkSecret!.trim();
+  }
   if (controllers != null) {
     controllers[0].text = config.idServer;
     controllers[1].text = config.relayServer;
     controllers[2].text = config.apiServer;
     controllers[3].text = config.key;
+  }
+  if (p2pControllers != null && p2pControllers.length >= 3) {
+    if (config.p2pAnchor != null) {
+      p2pControllers[0].text = config.p2pAnchor!;
+    }
+    if (config.p2pNetworkName != null) {
+      p2pControllers[1].text = config.p2pNetworkName!;
+    }
+    if (config.p2pNetworkSecret != null) {
+      p2pControllers[2].text = config.p2pNetworkSecret!;
+    }
+  }
+  // 整组校验 P2P 凭据一致性：不允许只填网络名或只填密钥，密钥非空时至少 12 位
+  final hasNet = config.p2pNetworkName != null;
+  final hasSec = config.p2pNetworkSecret != null;
+  if (hasNet || hasSec) {
+    final effectiveNet = config.p2pNetworkName ??
+        bind.mainGetOptionSync(key: 'p2p-network-name').trim();
+    final effectiveSec = config.p2pNetworkSecret ??
+        bind.mainGetOptionSync(key: 'p2p-network-secret').trim();
+    if (effectiveNet.isNotEmpty != effectiveSec.isNotEmpty) {
+      showToast('P2P 私有网络名与私有密钥需同时填写或同时留空');
+      return false;
+    }
+    if (effectiveSec.isNotEmpty && effectiveSec.length < 12) {
+      showToast('P2P 私有密钥长度不得少于 12 位');
+      return false;
+    }
   }
   // id
   if (config.idServer.isNotEmpty && errMsgs != null) {
@@ -3673,6 +3764,18 @@ Future<bool> setServerConfig(
   await bind.mainSetOption(key: 'relay-server', value: config.relayServer);
   await bind.mainSetOption(key: 'api-server', value: config.apiServer);
   await bind.mainSetOption(key: 'key', value: config.key);
+  if (config.p2pAnchor != null) {
+    await bind.mainSetOption(
+        key: 'p2p-anchor-server', value: config.p2pAnchor!);
+  }
+  if (config.p2pNetworkName != null) {
+    await bind.mainSetOption(
+        key: 'p2p-network-name', value: config.p2pNetworkName!);
+  }
+  if (config.p2pNetworkSecret != null) {
+    await bind.mainSetOption(
+        key: 'p2p-network-secret', value: config.p2pNetworkSecret!);
+  }
   final newApiServer = await bind.mainGetApiServer();
   if (oldApiServer.isNotEmpty &&
       oldApiServer != newApiServer &&

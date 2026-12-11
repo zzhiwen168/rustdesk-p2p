@@ -509,7 +509,14 @@ impl Client {
             .await
             .unwrap_or(0);
             if state <= 0 && !crate::p2p_bridge::is_warm() {
-                for _ in 0..15 {
+                // 使用单调截止时间约束冷启动等待预算：桌面端 3s，Android 按需冷启动 6s（一旦上线立即返回）
+                let wait_budget = if cfg!(target_os = "android") {
+                    std::time::Duration::from_secs(6)
+                } else {
+                    std::time::Duration::from_secs(3)
+                };
+                let wait_deadline = std::time::Instant::now() + wait_budget;
+                while std::time::Instant::now() < wait_deadline {
                     hbb_common::sleep(0.2).await;
                     state = tokio::task::spawn_blocking({
                         let p = peer_owned.clone();

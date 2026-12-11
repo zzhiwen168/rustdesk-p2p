@@ -180,11 +180,13 @@ customImageQualitySetting() {
 
 List<Widget> ServerConfigImportExportWidgets(
   List<TextEditingController> controllers,
-  List<RxString> errMsgs,
-) {
+  List<RxString> errMsgs, {
+  List<TextEditingController>? p2pControllers,
+}) {
   import() {
     Clipboard.getData(Clipboard.kTextPlain).then((value) {
-      importConfig(controllers, errMsgs, value?.text);
+      importConfig(controllers, errMsgs, value?.text,
+          p2pControllers: p2pControllers);
     });
   }
 

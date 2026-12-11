@@ -732,7 +732,9 @@ pub fn core_main() -> Option<CoreMainAction> {
             return None;
         }
     }
-    // 主 GUI 窗口启动时异步预热嵌入式 P2P 引擎，使点击远控时无需等待锚点握手即可秒连
+    // 桌面端主 GUI 窗口启动时异步预热嵌入式 P2P 引擎，使点击远控时无需等待锚点握手即可秒连；
+    // Android 纯主控端采用按需拉起 + 180 秒空闲自动休眠策略，不在启动时常驻空跑以节省电量。
+    #[cfg(not(target_os = "android"))]
     if args.is_empty() {
         std::thread::spawn(|| {
             crate::p2p_bridge::ensure_started(false);

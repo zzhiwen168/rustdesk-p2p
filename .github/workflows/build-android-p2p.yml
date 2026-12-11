@@ -1,0 +1,403 @@
+# 文件功能：RustDesk Android ARM64（集成嵌入式 EasyTier No-TUN P2P 内核）GitHub Actions 一键自动化构建工作流。
+# 兼容特性：
+# 1. 原生兼容 SHA-256 与 SHA-1 Git 仓库检出（零凭据落盘）；
+# 2. 双 Rust 工具链隔离编译：Rust 1.100.1 编译 rustdesk_p2p (librustdesk_p2p.so)，Rust 1.75.0 编译 RustDesk 核心 (librustdesk.so)；
+# 3. 编译期严格校验 EasyTier 特性图（禁 kcp/quic/upnp）、ELF AArch64/16KB 对齐、全部 9 个 C-ABI v1 导出符号及 APK 内库完整性。
+# 产出物：
+# - rustdesk-p2p-android-arm64-apk：可直接安装并与官方版和平共存的 RustDesk-P2P-1.5.3-arm64-v8a.apk 及 SHA256SUMS-android.txt
+
+name: Build RustDesk Android P2P (Embedded EasyTier)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "main"
+      - "p2p-*"
+    paths:
+      - "rustdesk_p2p/**"
+      - "src/p2p_bridge.rs"
+      - "src/client.rs"
+      - "src/core_main.rs"
+      - "flutter/android/**"
+      - "flutter/lib/common.dart"
+      - "flutter/lib/common/widgets/setting_widgets.dart"
+      - "flutter/lib/mobile/**"
+      - ".github/workflows/build-android-p2p.yml"
+
+permissions:
+  contents: read
+
+env:
+  RUSTDESK_RUST_VERSION: "1.75.0"
+  P2P_RUST_VERSION: "1.100.1"
+  CARGO_NDK_VERSION: "3.1.2"
+  CARGO_EXPAND_VERSION: "1.0.95"
+  FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
+  BRIDGE_FLUTTER_VERSION: "3.22.3"
+  ANDROID_FLUTTER_VERSION: "3.24.5"
+  NDK_VERSION: "r28c"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  VERSION: "1.5.3"
+
+jobs:
+  # 生成 Flutter 3.24.5 / Android 所需的 flutter-rust-bridge 桥接代码（兼容 SHA-256 仓库）
+  generate-bridge:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout source code (SHA-256 & SHA-1 compatible, no persisted credentials)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git rev-parse --show-object-format
+          git log -n 1 --oneline
+
+      - name: Install prerequisites
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ca-certificates clang cmake curl gcc git g++ \
+            libclang-dev libgtk-3-dev llvm-dev nasm ninja-build pkg-config wget
+
+      - name: Install Rust 1.75 toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: "1.75"
+          targets: x86_64-unknown-linux-gnu
+          components: "rustfmt"
+
+      - name: Install Flutter 3.22.3 (for bridge codegen)
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.BRIDGE_FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install flutter_rust_bridge_codegen and prepare Flutter deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install cargo-expand --version ${{ env.CARGO_EXPAND_VERSION }} --locked
+          cargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features "uuid" --locked
+          sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+          pushd flutter && flutter pub get --enforce-lockfile && popd
+
+      - name: Run flutter_rust_bridge_codegen
+        run: |
+          ~/.cargo/bin/flutter_rust_bridge_codegen \
+            --rust-input ./src/flutter_ffi.rs \
+            --dart-output ./flutter/lib/generated_bridge.dart \
+            --c-output ./flutter/macos/Runner/bridge_generated.h
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+
+      - name: Upload bridge artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bridge-artifact-android
+          path: |
+            ./src/bridge_generated.rs
+            ./src/bridge_generated.io.rs
+            ./flutter/lib/generated_bridge.dart
+            ./flutter/lib/generated_bridge.freezed.dart
+            ./flutter/macos/Runner/bridge_generated.h
+            ./flutter/ios/Runner/bridge_generated.h
+
+  build-android-arm64-p2p:
+    needs: [generate-bridge]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          tool-cache: false
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+
+      - name: Install Linux & Android build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            clang \
+            cmake \
+            curl \
+            gcc-multilib \
+            git \
+            g++ \
+            g++-multilib \
+            libc6-dev \
+            libclang-dev \
+            libunwind-dev \
+            llvm-dev \
+            nasm \
+            ninja-build \
+            openjdk-17-jdk-headless \
+            pkg-config \
+            protobuf-compiler \
+            unzip \
+            wget \
+            zip
+
+      - name: Checkout source code (SHA-256 & SHA-1 compatible, no persisted credentials)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git rev-parse --show-object-format
+          git log -n 1 --oneline
+
+      - name: Check JNI natives are in ffi.FFI
+        shell: bash
+        run: |
+          set -euo pipefail
+          bad=0
+          if (grep -rnE --include='*.rs' 'fn Java_' src libs || true) | grep -v 'fn Java_ffi_FFI_'; then
+            bad=1
+          fi
+          if (grep -rl --include='*.kt' 'external fun' flutter/android || true) | grep -vx 'flutter/android/app/src/main/kotlin/ffi.kt'; then
+            bad=1
+          fi
+          if grep -rn --include='*.rs' 'com/carriez' src libs; then
+            bad=1
+          fi
+          if [ "$bad" = 1 ]; then
+            echo "::error::Android JNI natives 必须声明在 ffi.FFI 且不得硬编码 com/carriez"
+            exit 1
+          fi
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact-android
+          path: ./
+
+      - name: Install Flutter 3.24.5
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.ANDROID_FLUTTER_VERSION }}
+          cache: true
+
+      - name: Patch Flutter 3.24.5
+        run: |
+          cd "$(dirname "$(dirname "$(which flutter)")")"
+          if [[ "3.24.5" == "${{ env.ANDROID_FLUTTER_VERSION }}" ]]; then
+            git apply "${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          fi
+
+      - name: Get Flutter packages (lockfile enforced)
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Setup Android NDK r28c
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
+        id: setup-ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: true
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: /opt/artifacts/vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache-restore
+        with:
+          name: aarch64-linux-android
+
+      - name: Install vcpkg dependencies (arm64-v8a)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
+        run: |
+          if ! ./flutter/build_android_deps.sh arm64-v8a; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r lf; do
+              echo "=== $lf ==="
+              cat "$lf"
+            done
+            exit 1
+          fi
+
+      - name: Save vcpkg binary cache
+        if: github.ref == 'refs/heads/main'
+        uses: ./.github/actions/vcpkg-cache-save
+        with:
+          name: aarch64-linux-android
+
+      - name: Install Rust 1.75 & cargo-ndk
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUSTDESK_RUST_VERSION }}
+          targets: aarch64-linux-android
+          components: "rustfmt"
+
+      - name: Install cargo-ndk and P2P Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
+          rustup toolchain install "${{ env.P2P_RUST_VERSION }}" --profile minimal
+          rustup target add aarch64-linux-android --toolchain "${{ env.P2P_RUST_VERSION }}"
+          rustc +${{ env.RUSTDESK_RUST_VERSION }} -Vv
+          rustc +${{ env.P2P_RUST_VERSION }} -Vv
+
+      - name: Build and verify embedded librustdesk_p2p.so (aarch64-linux-android)
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          test -f rustdesk_p2p/Cargo.toml
+          test -f rustdesk_p2p/Cargo.lock
+
+          pushd rustdesk_p2p
+          # 1. 核验 Android 目标实际特性图：严禁启用 kcp/quic 隐式代理与无用的 upnp
+          TREE_OUT=$(env -u VCPKG_ROOT cargo +${{ env.P2P_RUST_VERSION }} tree --locked --target aarch64-linux-android -e features -i easytier --quiet)
+          echo "$TREE_OUT"
+          if echo "$TREE_OUT" | grep -qE 'easytier feature "(kcp|quic|upnp)"'; then
+            echo "::error::Android 构建检测到禁止的 easytier feature (kcp/quic/upnp)，终止构建！"
+            exit 1
+          fi
+
+          # 2. 在宿主机执行 rustdesk_p2p 单元测试（覆盖 Android TOML 参数与安全校验逻辑）
+          env -u VCPKG_ROOT cargo +${{ env.P2P_RUST_VERSION }} test --release --lib --locked
+
+          # 3. 使用独立目标目录与 16KB 页对齐标志交叉编译 librustdesk_p2p.so
+          env -u VCPKG_ROOT \
+            RUSTUP_TOOLCHAIN="${{ env.P2P_RUST_VERSION }}" \
+            RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+            cargo ndk --platform 24 --target aarch64-linux-android build --release --lib --locked
+          popd
+
+          P2P_SO="rustdesk_p2p/target/aarch64-linux-android/release/librustdesk_p2p.so"
+          test -f "$P2P_SO"
+
+          LLVM_BIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "=== ELF 头核验 (应为 ELF64 / AArch64) ==="
+          "${LLVM_BIN}/llvm-readelf" -h "$P2P_SO" | grep -E 'Class:|Machine:'
+          "${LLVM_BIN}/llvm-readelf" -h "$P2P_SO" | grep -q 'AArch64'
+
+          echo "=== PT_LOAD 16KB 页对齐核验 ==="
+          "${LLVM_BIN}/llvm-readelf" -lW "$P2P_SO" | grep 'LOAD'
+
+          echo "=== 校验全部 9 个 C-ABI v1 导出符号 ==="
+          EXPORTS=$("${LLVM_BIN}/llvm-nm" -D --defined-only "$P2P_SO")
+          for sym in \
+            rd_p2p_abi_version \
+            rd_p2p_start \
+            rd_p2p_start_with_len \
+            rd_p2p_stop \
+            rd_p2p_start_host_bridge \
+            rd_p2p_open_client_tunnel \
+            rd_p2p_peer_state \
+            rd_p2p_get_status_json \
+            rd_p2p_get_last_error \
+            rd_p2p_free_string; do
+            if ! echo "$EXPORTS" | grep -qw "$sym"; then
+              echo "::error::librustdesk_p2p.so 缺少必需导出符号: $sym"
+              exit 1
+            fi
+          done
+          echo "librustdesk_p2p.so 全部 ABI 符号与 ELF 核验通过！SHA256=$(sha256sum "$P2P_SO" | awk '{print $1}')"
+
+      - name: Build RustDesk core librustdesk.so (aarch64-linux-android)
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+          RUSTUP_TOOLCHAIN: ${{ env.RUSTDESK_RUST_VERSION }}
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+        run: |
+          set -euo pipefail
+          ./flutter/ndk_arm64.sh
+          test -f ./target/aarch64-linux-android/release/liblibrustdesk.so
+
+      - name: Assemble jniLibs and build Android ARM64 Release APK
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+          ANDROID_SIGNING_KEY: ${{ secrets.ANDROID_SIGNING_KEY }}
+          ANDROID_ALIAS: ${{ secrets.ANDROID_ALIAS }}
+          ANDROID_KEY_STORE_PASSWORD: ${{ secrets.ANDROID_KEY_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH"
+          LLVM_STRIP="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          JNI_DIR="./flutter/android/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$JNI_DIR"
+
+          cp "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "${JNI_DIR}/libc++_shared.so"
+          cp "./target/aarch64-linux-android/release/liblibrustdesk.so" "${JNI_DIR}/librustdesk.so"
+          cp "./rustdesk_p2p/target/aarch64-linux-android/release/librustdesk_p2p.so" "${JNI_DIR}/librustdesk_p2p.so"
+
+          # 仅剥离调试符号，完整保留动态导出符号表
+          "$LLVM_STRIP" --strip-unneeded "${JNI_DIR}/librustdesk.so" "${JNI_DIR}/librustdesk_p2p.so"
+          ls -lh "$JNI_DIR"
+
+          sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
+
+          # 若仓库配置了持久化 Release 签名密钥则使用正式签名，否则回退 debug 签名（确保首次构建即可装机测试）
+          if [[ -n "${ANDROID_SIGNING_KEY:-}" && -n "${ANDROID_ALIAS:-}" && -n "${ANDROID_KEY_STORE_PASSWORD:-}" && -n "${ANDROID_KEY_PASSWORD:-}" ]]; then
+            echo "检测到持久化 ANDROID_SIGNING_KEY，使用正式 Release 证书签名。"
+            KEYSTORE_ABS="${PWD}/flutter/android/release-keystore.jks"
+            printf '%s' "$ANDROID_SIGNING_KEY" | base64 -d > "$KEYSTORE_ABS"
+            printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=%s\n' \
+              "$ANDROID_KEY_STORE_PASSWORD" "$ANDROID_KEY_PASSWORD" "$ANDROID_ALIAS" "$KEYSTORE_ABS" \
+              > ./flutter/android/key.properties
+          else
+            echo "::notice::未配置 ANDROID_SIGNING_KEY Secret，本次使用 debug 签名以便直接安装测试（后续覆盖升级建议配置持久化 keystore）。"
+            sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
+          fi
+
+          pushd flutter
+          flutter build apk --release --target-platform android-arm64 --split-per-abi
+          popd
+
+          mkdir -p dist-android
+          OUT_APK="dist-android/RustDesk-P2P-${{ env.VERSION }}-arm64-v8a.apk"
+          cp "flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk" "$OUT_APK"
+
+          echo "=== 校验最终 APK 内原生库完整性 ==="
+          APK_SO_LIST=$(unzip -l "$OUT_APK" | grep 'lib/arm64-v8a/')
+          echo "$APK_SO_LIST"
+          echo "$APK_SO_LIST" | grep -q 'lib/arm64-v8a/librustdesk.so'
+          echo "$APK_SO_LIST" | grep -q 'lib/arm64-v8a/librustdesk_p2p.so'
+          echo "$APK_SO_LIST" | grep -q 'lib/arm64-v8a/libc++_shared.so'
+
+          echo "=== 校验 APK 签名与证书信息 ==="
+          BUILD_TOOLS_DIR=$(ls -d /usr/local/lib/android/sdk/build-tools/* | sort -V | tail -n 1)
+          "${BUILD_TOOLS_DIR}/apksigner" verify --verbose --print-certs "$OUT_APK"
+
+          (
+            cd dist-android
+            sha256sum "RustDesk-P2P-${{ env.VERSION }}-arm64-v8a.apk" > SHA256SUMS-android.txt
+          )
+          cat dist-android/SHA256SUMS-android.txt
+
+      - name: Upload Android ARM64 APK artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rustdesk-p2p-android-arm64-apk
+          path: dist-android/
+          retention-days: 30

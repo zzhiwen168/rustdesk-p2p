@@ -19,14 +19,17 @@
 
 use std::{
     ffi::{CStr, CString},
-    fs, io,
     os::raw::{c_char, c_int},
-    path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicU16, AtomicU8, Ordering},
+        atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering},
         Condvar, Mutex, OnceLock,
     },
     time::{Duration, Instant},
+};
+#[cfg(not(target_os = "android"))]
+use std::{
+    fs, io,
+    path::{Component, Path, PathBuf},
 };
 
 use hbb_common::{
@@ -34,6 +37,7 @@ use hbb_common::{
     libloading::{Library, Symbol},
     log, serde_json,
 };
+use sha2::{Digest, Sha256};
 
 const EXPECTED_ABI_VERSION: u32 = 1;
 
@@ -67,9 +71,18 @@ struct P2pDll {
 
 static DLL_INSTANCE: OnceLock<Option<P2pDll>> = OnceLock::new();
 static ENGINE_ROLE: AtomicU8 = AtomicU8::new(ROLE_NONE);
+static ENGINE_GEN: AtomicU64 = AtomicU64::new(0);
 static HOST_BRIDGE_PORT: AtomicU16 = AtomicU16::new(0);
 static LIFECYCLE_LOCK: OnceLock<TimedLifecycleLock> = OnceLock::new();
 static START_INSTANT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static ACTIVE_CONFIG_DIGEST: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
+static LAST_ACTIVITY_INSTANT: OnceLock<Mutex<Instant>> = OnceLock::new();
+#[cfg(target_os = "android")]
+static ANDROID_IDLE_WATCHDOG: OnceLock<()> = OnceLock::new();
+#[cfg(target_os = "android")]
+const ANDROID_IDLE_STOP_AFTER: Duration = Duration::from_secs(180);
+#[cfg(target_os = "android")]
+const ANDROID_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// 支持有界超时获取的生命周期互斥锁，确保 `p2p_bridge::stop()` 的外层锁等待同样受 5 秒预算约束
 struct TimedLifecycleLock {
@@ -553,7 +566,7 @@ fn has_reparse_point_in_chain(path: &Path) -> bool {
     false
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
 fn has_reparse_point_in_chain(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
@@ -571,7 +584,7 @@ fn is_high_risk_temp_or_download_dir(dir: &Path) -> bool {
         .any(|c| matches!(c.as_str(), "temp" | "tmp" | "downloads"))
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
 fn is_high_risk_temp_or_download_dir(_dir: &Path) -> bool {
     false
 }
@@ -630,7 +643,7 @@ fn check_admin_protected_install(canonical_dir: &Path, target_dll: Option<&Path>
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
 fn check_admin_protected_install(
     _canonical_dir: &Path,
     _target_dll: Option<&Path>,
@@ -639,6 +652,7 @@ fn check_admin_protected_install(
 }
 
 /// 按当前进程权限计算是否必须执行管理员受保护加载策略
+#[cfg(not(target_os = "android"))]
 fn effective_require_admin_protected(require_admin_for_role: bool) -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -651,6 +665,7 @@ fn effective_require_admin_protected(require_admin_for_role: bool) -> bool {
 }
 
 /// 获取当前可执行文件同目录下子路径的受信任绝对路径，并返回该目录是否满足特权保护边界
+#[cfg(not(target_os = "android"))]
 fn trusted_exe_subpath(rel_parts: &[&str], require_admin_protected: bool) -> Option<(PathBuf, bool)> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
@@ -710,6 +725,7 @@ fn trusted_exe_subpath(rel_parts: &[&str], require_admin_protected: bool) -> Opt
     Some((final_path, is_admin_trusted))
 }
 
+#[cfg(not(target_os = "android"))]
 unsafe fn load_trusted_library(path: &PathBuf) -> Result<Library, hbb_common::libloading::Error> {
     #[cfg(target_os = "windows")]
     {
@@ -724,9 +740,78 @@ unsafe fn load_trusted_library(path: &PathBuf) -> Result<Library, hbb_common::li
     }
 }
 
+/// 解析并校验已加载动态库的全部 C-ABI v1 导出符号（桌面端与 Android 共用）
+unsafe fn bind_p2p_symbols(lib: Library, trusted_for_host: bool) -> Option<P2pDll> {
+    let abi_ver: Symbol<FnAbiVersion> = match lib.get(b"rd_p2p_abi_version\0") {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!("rustdesk_p2p 缺少 rd_p2p_abi_version，拒绝加载: {e}");
+            return None;
+        }
+    };
+    let actual_abi = (*abi_ver)();
+    if actual_abi != EXPECTED_ABI_VERSION {
+        log::warn!(
+            "rustdesk_p2p ABI 版本不匹配 (期望 {}, 实际 {})，拒绝加载",
+            EXPECTED_ABI_VERSION,
+            actual_abi
+        );
+        return None;
+    }
+
+    let start_with_len: Symbol<FnStartWithLen> = lib.get(b"rd_p2p_start_with_len\0").ok()?;
+    let stop: Symbol<FnStop> = lib.get(b"rd_p2p_stop\0").ok()?;
+    let start_host_bridge: Symbol<FnStartHostBridge> =
+        lib.get(b"rd_p2p_start_host_bridge\0").ok()?;
+    let open_client_tunnel: Symbol<FnOpenClientTunnel> =
+        lib.get(b"rd_p2p_open_client_tunnel\0").ok()?;
+    let peer_state: Symbol<FnPeerState> = lib.get(b"rd_p2p_peer_state\0").ok()?;
+    let get_status_json: Symbol<FnGetStatusJson> = lib.get(b"rd_p2p_get_status_json\0").ok()?;
+    let get_last_error: Symbol<FnGetLastError> = lib.get(b"rd_p2p_get_last_error\0").ok()?;
+    let free_string: Symbol<FnFreeString> = lib.get(b"rd_p2p_free_string\0").ok()?;
+
+    Some(P2pDll {
+        trusted_for_host,
+        start_with_len: *start_with_len,
+        stop: *stop,
+        start_host_bridge: *start_host_bridge,
+        open_client_tunnel: *open_client_tunnel,
+        peer_state: *peer_state,
+        get_status_json: *get_status_json,
+        get_last_error: *get_last_error,
+        free_string: *free_string,
+        _lib: lib,
+    })
+}
+
 /// 加载嵌入式 P2P 内核动态库：
-/// - 首次加载根据进程实际权限与请求角色执行目录/重解析点/KnownFolder/所有者/DACL 安全校验；
-/// - 若已加载实例不符合特权 Host 策略（`!dll.trusted_for_host`），调用方请求 Host 或提权上下文时直接拒绝复用。
+/// - 桌面端：首次加载根据进程实际权限与请求角色执行目录/重解析点/KnownFolder/所有者/DACL 安全校验；
+/// - Android 端：定位纯主控端，拒绝 Host 角色，直接通过系统 linker namespace 按 basename 加载受签名 APK 内的 `librustdesk_p2p.so`。
+#[cfg(target_os = "android")]
+fn load_dll(require_admin_for_role: bool) -> Option<&'static P2pDll> {
+    if require_admin_for_role {
+        log::debug!("Android 增强版仅作为主控端运行，跳过受控端 P2P 桥接");
+        return None;
+    }
+    DLL_INSTANCE
+        .get_or_init(|| match unsafe { Library::new("librustdesk_p2p.so") } {
+            Ok(lib) => {
+                let loaded = unsafe { bind_p2p_symbols(lib, false) }?;
+                log::info!(
+                    "Android 已安全加载嵌入式 P2P 内核 librustdesk_p2p.so (ABI v{})",
+                    EXPECTED_ABI_VERSION
+                );
+                Some(loaded)
+            }
+            Err(e) => {
+                log::warn!("Android 加载 librustdesk_p2p.so 失败，回落原生传输栈: {}", e);
+                None
+            }
+        })
+        .as_ref()
+}
+
+#[cfg(not(target_os = "android"))]
 fn load_dll(require_admin_for_role: bool) -> Option<&'static P2pDll> {
     let need_admin = effective_require_admin_protected(require_admin_for_role);
     let loaded_opt = DLL_INSTANCE
@@ -749,53 +834,7 @@ fn load_dll(require_admin_for_role: bool) -> Option<&'static P2pDll> {
 
             match unsafe { load_trusted_library(&path) } {
                 Ok(lib) => {
-                    let loaded = unsafe {
-                        let abi_ver: Symbol<FnAbiVersion> = match lib.get(b"rd_p2p_abi_version\0") {
-                            Ok(s) => s,
-                            Err(e) => {
-                                log::warn!("rustdesk_p2p 缺少 rd_p2p_abi_version，拒绝加载: {e}");
-                                return None;
-                            }
-                        };
-                        let actual_abi = (*abi_ver)();
-                        if actual_abi != EXPECTED_ABI_VERSION {
-                            log::warn!(
-                                "rustdesk_p2p ABI 版本不匹配 (期望 {}, 实际 {})，拒绝加载",
-                                EXPECTED_ABI_VERSION,
-                                actual_abi
-                            );
-                            return None;
-                        }
-
-                        let start_with_len: Symbol<FnStartWithLen> =
-                            lib.get(b"rd_p2p_start_with_len\0").ok()?;
-                        let stop: Symbol<FnStop> = lib.get(b"rd_p2p_stop\0").ok()?;
-                        let start_host_bridge: Symbol<FnStartHostBridge> =
-                            lib.get(b"rd_p2p_start_host_bridge\0").ok()?;
-                        let open_client_tunnel: Symbol<FnOpenClientTunnel> =
-                            lib.get(b"rd_p2p_open_client_tunnel\0").ok()?;
-                        let peer_state: Symbol<FnPeerState> =
-                            lib.get(b"rd_p2p_peer_state\0").ok()?;
-                        let get_status_json: Symbol<FnGetStatusJson> =
-                            lib.get(b"rd_p2p_get_status_json\0").ok()?;
-                        let get_last_error: Symbol<FnGetLastError> =
-                            lib.get(b"rd_p2p_get_last_error\0").ok()?;
-                        let free_string: Symbol<FnFreeString> =
-                            lib.get(b"rd_p2p_free_string\0").ok()?;
-
-                        P2pDll {
-                            trusted_for_host,
-                            start_with_len: *start_with_len,
-                            stop: *stop,
-                            start_host_bridge: *start_host_bridge,
-                            open_client_tunnel: *open_client_tunnel,
-                            peer_state: *peer_state,
-                            get_status_json: *get_status_json,
-                            get_last_error: *get_last_error,
-                            free_string: *free_string,
-                            _lib: lib,
-                        }
-                    };
+                    let loaded = unsafe { bind_p2p_symbols(lib, trusted_for_host) }?;
                     log::info!(
                         "已安全加载嵌入式 P2P 内核动态库 (ABI v{}, trusted_for_host={}): {:?}",
                         EXPECTED_ABI_VERSION,
@@ -836,6 +875,7 @@ fn take_last_error(dll: &P2pDll) -> String {
 }
 
 /// 配置文件读取诊断结果：严格区分未配置、ACL 权限拒绝与格式损坏
+#[cfg(not(target_os = "android"))]
 enum LocalConfigLoad {
     Loaded(serde_json::Value),
     NotConfigured,
@@ -843,6 +883,17 @@ enum LocalConfigLoad {
     InvalidFormat(PathBuf, String),
 }
 
+#[cfg(target_os = "android")]
+enum LocalConfigLoad {
+    NotConfigured,
+}
+
+#[cfg(target_os = "android")]
+fn read_local_p2p_file_config(_require_admin_for_role: bool) -> LocalConfigLoad {
+    LocalConfigLoad::NotConfigured
+}
+
+#[cfg(not(target_os = "android"))]
 fn read_local_p2p_file_config(require_admin_for_role: bool) -> LocalConfigLoad {
     let need_admin = effective_require_admin_protected(require_admin_for_role);
     let candidates = [
@@ -881,23 +932,31 @@ pub fn is_enabled() -> bool {
     !is_disable_option_active(&Config::get_option("disable-embedded-p2p"))
 }
 
-/// 检测当前程序目录是否携带嵌入式 P2P 动态库（用于防止官方原版自动更新覆盖增强版）
+/// 检测当前构建/程序目录是否属于嵌入式 P2P 增强版（用于防止官方原版自动更新覆盖增强版）
 pub fn has_embedded_p2p_dll() -> bool {
-    #[cfg(target_os = "windows")]
-    let file_name = "rustdesk_p2p.dll";
-    #[cfg(target_os = "linux")]
-    let file_name = "librustdesk_p2p.so";
-    #[cfg(target_os = "macos")]
-    let file_name = "librustdesk_p2p.dylib";
+    #[cfg(target_os = "android")]
+    {
+        // Android 增强版的产品身份由编译目标决定，与运行时 dlopen 结果解耦，防止意外触发官方更新覆盖
+        true
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        #[cfg(target_os = "windows")]
+        let file_name = "rustdesk_p2p.dll";
+        #[cfg(target_os = "linux")]
+        let file_name = "librustdesk_p2p.so";
+        #[cfg(target_os = "macos")]
+        let file_name = "librustdesk_p2p.dylib";
 
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let Some(dir) = exe.parent() else {
-        return false;
-    };
-    let candidate = dir.join(file_name);
-    candidate.is_file() && !has_reparse_point_in_chain(&candidate)
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let Some(dir) = exe.parent() else {
+            return false;
+        };
+        let candidate = dir.join(file_name);
+        candidate.is_file() && !has_reparse_point_in_chain(&candidate)
+    }
 }
 
 fn resolve_anchor_peers(file_cfg: Option<&serde_json::Value>) -> Vec<String> {
@@ -986,26 +1045,187 @@ fn clear_start_instant() {
     }
 }
 
-/// 在调用方已持有 `LIFECYCLE_LOCK` 锁时执行引擎启动或角色升级（保证角色校验与后续绑定在同一临界区内完成）
+fn clear_active_config_digest() {
+    if let Some(m) = ACTIVE_CONFIG_DIGEST.get() {
+        if let Ok(mut g) = m.lock() {
+            *g = None;
+        }
+    }
+}
+
+fn set_active_config_digest(digest: [u8; 32]) {
+    let slot = ACTIVE_CONFIG_DIGEST.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = slot.lock() {
+        *g = Some(digest);
+    }
+}
+
+fn current_active_config_digest() -> Option<[u8; 32]> {
+    ACTIVE_CONFIG_DIGEST
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| *g)
+}
+
+fn touch_last_activity() {
+    let slot = LAST_ACTIVITY_INSTANT.get_or_init(|| Mutex::new(Instant::now()));
+    if let Ok(mut g) = slot.lock() {
+        *g = Instant::now();
+    }
+}
+
+#[cfg(target_os = "android")]
+fn last_activity_elapsed() -> Duration {
+    LAST_ACTIVITY_INSTANT
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map(|g| g.elapsed())
+        .unwrap_or(Duration::ZERO)
+}
+
+/// 使用带显式长度前缀的 SHA-256 编码计算当前生效 P2P 配置摘要（仅用于检测配置热更新，绝不输出到日志）
+fn compute_config_digest(
+    raw_id: &str,
+    anchors: &[String],
+    net_name: &str,
+    net_secret: &str,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    let mut feed = |bytes: &[u8]| {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    };
+    feed(raw_id.trim().as_bytes());
+    hasher.update((anchors.len() as u64).to_be_bytes());
+    for a in anchors {
+        feed(a.trim().as_bytes());
+    }
+    feed(net_name.trim().as_bytes());
+    feed(net_secret.trim().as_bytes());
+    hasher.finalize().into()
+}
+
+/// 在调用方已持有 `LIFECYCLE_LOCK` 锁时停止运行中的 P2P 实例并清理本地状态
+fn stop_existing_locked(dll: &P2pDll, reason: &str) -> bool {
+    let stop_rc = unsafe { (dll.stop)() };
+    if stop_rc == 0 {
+        ENGINE_GEN.fetch_add(1, Ordering::AcqRel);
+        clear_start_instant();
+        clear_active_config_digest();
+        HOST_BRIDGE_PORT.store(0, Ordering::Release);
+        ENGINE_ROLE.store(ROLE_NONE, Ordering::Release);
+        log::info!("已停止嵌入式 P2P 实例（原因：{}）", reason);
+        true
+    } else {
+        log::warn!(
+            "停止嵌入式 P2P 实例失败 (reason={}, rc={}, err={})，保留原状态",
+            reason,
+            stop_rc,
+            take_last_error(dll)
+        );
+        false
+    }
+}
+
+#[cfg(target_os = "android")]
+fn query_active_client_tunnels(dll: &P2pDll) -> Option<u64> {
+    let raw = unsafe {
+        let ptr = (dll.get_status_json)();
+        if ptr.is_null() {
+            return None;
+        }
+        let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        (dll.free_string)(ptr);
+        s
+    };
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("active_client_tunnels").and_then(|v| v.as_u64())
+}
+
+/// Android 主控端专属省电看门狗：
+/// 仅当底层 Semaphore RAII 报告 `active_client_tunnels == 0` 且距最近活动满 180 秒时，
+/// 在 `LIFECYCLE_LOCK` 内二次复核 `ENGINE_GEN` 与隧道数为 0 后才停机，绝不切断正在进行的长远控会话。
+#[cfg(target_os = "android")]
+fn ensure_android_idle_watchdog() {
+    ANDROID_IDLE_WATCHDOG.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("rustdesk-p2p-idle-watchdog".to_owned())
+            .spawn(|| {
+                let mut idle_since: Option<Instant> = None;
+                loop {
+                    std::thread::sleep(ANDROID_IDLE_POLL_INTERVAL);
+                    if ENGINE_ROLE.load(Ordering::Acquire) != ROLE_CLIENT_GUI {
+                        idle_since = None;
+                        continue;
+                    }
+                    let Some(dll) = DLL_INSTANCE.get().and_then(|o| o.as_ref()) else {
+                        idle_since = None;
+                        continue;
+                    };
+                    let observed_gen = ENGINE_GEN.load(Ordering::Acquire);
+                    match query_active_client_tunnels(dll) {
+                        Some(0) => {
+                            let since = *idle_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() < ANDROID_IDLE_STOP_AFTER
+                                || last_activity_elapsed() < ANDROID_IDLE_STOP_AFTER
+                            {
+                                continue;
+                            }
+                            let lock = LIFECYCLE_LOCK.get_or_init(TimedLifecycleLock::new);
+                            let Some(_guard) =
+                                lock.try_lock_until(Instant::now() + Duration::from_secs(1))
+                            else {
+                                idle_since = None;
+                                continue;
+                            };
+                            if ENGINE_ROLE.load(Ordering::Acquire) == ROLE_CLIENT_GUI
+                                && ENGINE_GEN.load(Ordering::Acquire) == observed_gen
+                                && last_activity_elapsed() >= ANDROID_IDLE_STOP_AFTER
+                                && query_active_client_tunnels(dll) == Some(0)
+                            {
+                                let _ = stop_existing_locked(
+                                    dll,
+                                    "Android主控端空闲满180秒且无活跃远控隧道，自动休眠省电",
+                                );
+                                idle_since = None;
+                            } else {
+                                idle_since = None;
+                            }
+                        }
+                        // 有活跃远控隧道（>0）或状态查询异常时均保守重置计时，绝不误杀长会话
+                        _ => {
+                            idle_since = None;
+                        }
+                    }
+                }
+            });
+    });
+}
+
+/// 在调用方已持有 `LIFECYCLE_LOCK` 锁时执行引擎启动、配置热更新重启或角色升级（全过程原子串行）
 fn ensure_started_locked(is_host: bool) -> Option<&'static P2pDll> {
+    touch_last_activity();
+
     if !is_enabled() {
+        if ENGINE_ROLE.load(Ordering::Acquire) != ROLE_NONE {
+            if let Some(dll) = DLL_INSTANCE.get().and_then(|opt| opt.as_ref()) {
+                let _ = stop_existing_locked(dll, "用户已禁用嵌入式P2P");
+            }
+        }
         return None;
     }
+
     let dll = load_dll(is_host)?;
-
-    let current_role = ENGINE_ROLE.load(Ordering::Acquire);
-    if current_role == ROLE_HOST_SERVICE || (!is_host && current_role == ROLE_CLIENT_GUI) {
-        return Some(dll);
-    }
-
     let raw_id = Config::get_id();
     if raw_id.trim().is_empty() {
         return None;
     }
 
     let file_cfg = match read_local_p2p_file_config(is_host) {
+        #[cfg(not(target_os = "android"))]
         LocalConfigLoad::Loaded(v) => Some(v),
         LocalConfigLoad::NotConfigured => None,
+        #[cfg(not(target_os = "android"))]
         LocalConfigLoad::AccessDenied(p) => {
             log::error!(
                 "无法读取嵌入式 P2P 配置文件 {:?}（权限被拒绝 PermissionDenied），请核查 ACL 授权给当前桌面/服务账户",
@@ -1013,6 +1233,7 @@ fn ensure_started_locked(is_host: bool) -> Option<&'static P2pDll> {
             );
             None
         }
+        #[cfg(not(target_os = "android"))]
         LocalConfigLoad::InvalidFormat(p, err) => {
             log::warn!("嵌入式 P2P 配置文件 {:?} 格式无效: {}", p, err);
             None
@@ -1022,32 +1243,44 @@ fn ensure_started_locked(is_host: bool) -> Option<&'static P2pDll> {
     let anchors = resolve_anchor_peers(file_cfg.as_ref());
     if anchors.is_empty() {
         log::debug!("未配置自建服务器锚点，跳过嵌入式 P2P 引擎启动");
+        if ENGINE_ROLE.load(Ordering::Acquire) != ROLE_NONE {
+            let _ = stop_existing_locked(dll, "自建锚点配置已清空");
+        }
         return None;
     }
 
     let Some((net_name, net_secret)) = resolve_network_credentials(file_cfg.as_ref()) else {
         log::info!("未提供有效的 P2P 私有网络密钥，安全沿用原生 RustDesk 传输");
+        if ENGINE_ROLE.load(Ordering::Acquire) != ROLE_NONE {
+            let _ = stop_existing_locked(dll, "P2P私有网络凭据已清空或无效");
+        }
         return None;
     };
 
-    if is_host && current_role == ROLE_CLIENT_GUI {
-        if !dll.trusted_for_host {
+    let desired_digest = compute_config_digest(&raw_id, &anchors, &net_name, &net_secret);
+    let current_role = ENGINE_ROLE.load(Ordering::Acquire);
+    let config_matches = current_active_config_digest() == Some(desired_digest);
+
+    if (current_role == ROLE_HOST_SERVICE || (!is_host && current_role == ROLE_CLIENT_GUI))
+        && config_matches
+    {
+        return Some(dll);
+    }
+
+    // 检测到配置热更新或同进程角色升级时，先在同一临界区内干净停止旧实例
+    if current_role != ROLE_NONE {
+        if is_host && current_role == ROLE_CLIENT_GUI && !dll.trusted_for_host {
             log::error!("当前已加载的 DLL 未满足受保护目录策略，拒绝从 GUI 升级为 Host 角色");
             return None;
         }
-        log::info!("检测到同进程启动受控端服务，先停止旧 GUI P2P 实例再升级为精确设备 ID 角色");
-        let stop_rc = unsafe { (dll.stop)() };
-        if stop_rc != 0 {
-            log::warn!(
-                "角色升级前停止旧实例失败 (rc={}, err={})，保持原状态中止升级",
-                stop_rc,
-                take_last_error(dll)
-            );
+        let reason = if !config_matches {
+            "检测到P2P锚点或私有网络凭据更新，原子重启引擎"
+        } else {
+            "同进程由GUI客户端升级为Host受控端角色"
+        };
+        if !stop_existing_locked(dll, reason) {
             return None;
         }
-        clear_start_instant();
-        HOST_BRIDGE_PORT.store(0, Ordering::Release);
-        ENGINE_ROLE.store(ROLE_NONE, Ordering::Release);
     }
 
     let local_id = if is_host {
@@ -1061,7 +1294,7 @@ fn ensure_started_locked(is_host: bool) -> Option<&'static P2pDll> {
         "anchor_peers": anchors,
         "network_name": net_name,
         "network_secret": net_secret,
-        "bypass_tun_proxy": true,
+        "bypass_tun_proxy": !cfg!(target_os = "android"),
         "enable_kcp_proxy": false,
         "enable_quic_proxy": false,
     });
@@ -1073,12 +1306,17 @@ fn ensure_started_locked(is_host: bool) -> Option<&'static P2pDll> {
         if let Ok(mut guard_ts) = start_slot.lock() {
             *guard_ts = Some(std::time::Instant::now());
         }
+        set_active_config_digest(desired_digest);
         let next_role = if is_host {
             ROLE_HOST_SERVICE
         } else {
             ROLE_CLIENT_GUI
         };
         ENGINE_ROLE.store(next_role, Ordering::Release);
+        ENGINE_GEN.fetch_add(1, Ordering::AcqRel);
+        touch_last_activity();
+        #[cfg(target_os = "android")]
+        ensure_android_idle_watchdog();
         log::info!(
             "嵌入式 P2P 引擎启动成功: id={}, role={}, anchors={:?}",
             local_id,
@@ -1093,13 +1331,6 @@ fn ensure_started_locked(is_host: bool) -> Option<&'static P2pDll> {
 }
 
 pub fn ensure_started(is_host: bool) -> bool {
-    if !is_enabled() {
-        return false;
-    }
-    let current_role = ENGINE_ROLE.load(Ordering::Acquire);
-    if current_role == ROLE_HOST_SERVICE || (!is_host && current_role == ROLE_CLIENT_GUI) {
-        return true;
-    }
     let lock = LIFECYCLE_LOCK.get_or_init(TimedLifecycleLock::new);
     let _guard = lock.lock();
     ensure_started_locked(is_host).is_some()
@@ -1156,6 +1387,7 @@ pub fn start_host_bridge(local_rustdesk_port: u16) -> bool {
 }
 
 pub fn peer_state(peer_id: &str) -> i32 {
+    touch_last_activity();
     if ENGINE_ROLE.load(Ordering::Acquire) == ROLE_NONE {
         return 0;
     }
@@ -1169,6 +1401,7 @@ pub fn peer_state(peer_id: &str) -> i32 {
 }
 
 pub fn open_client_tunnel(peer_id: &str, one_shot: bool) -> Option<u16> {
+    touch_last_activity();
     if !ensure_started(false) {
         return None;
     }
@@ -1178,6 +1411,7 @@ pub fn open_client_tunnel(peer_id: &str, one_shot: bool) -> Option<u16> {
     let rc = unsafe {
         (dll.open_client_tunnel)(c_id.as_ptr(), if one_shot { 1 } else { 0 }, &mut local_port)
     };
+    touch_last_activity();
     if rc == 0 && local_port > 0 {
         Some(local_port)
     } else {
@@ -1217,30 +1451,46 @@ pub fn stop() -> bool {
         return false;
     };
     let Some(dll) = DLL_INSTANCE.get().and_then(|opt| opt.as_ref()) else {
+        ENGINE_GEN.fetch_add(1, Ordering::AcqRel);
         clear_start_instant();
-        ENGINE_ROLE.store(ROLE_NONE, Ordering::Release);
+        clear_active_config_digest();
         HOST_BRIDGE_PORT.store(0, Ordering::Release);
+        ENGINE_ROLE.store(ROLE_NONE, Ordering::Release);
         return true;
     };
-    let rc = unsafe { (dll.stop)() };
-    if rc == 0 {
-        clear_start_instant();
-        ENGINE_ROLE.store(ROLE_NONE, Ordering::Release);
-        HOST_BRIDGE_PORT.store(0, Ordering::Release);
-        true
-    } else {
-        log::warn!(
-            "停止嵌入式 P2P 引擎失败 (rc={}, err={})，保留状态等待重试",
-            rc,
-            take_last_error(dll)
-        );
-        false
-    }
+    stop_existing_locked(dll, "显式请求停止")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_digest_is_structured_and_collision_resistant() {
+        let d1 = compute_config_digest(
+            "100001",
+            &["tcp://203.0.113.10:21119".to_owned()],
+            "mesh-a",
+            "0123456789abcdef",
+        );
+        let d2 = compute_config_digest(
+            "100001",
+            &["tcp://203.0.113.10:21119".to_owned()],
+            "mesh-a",
+            "0123456789abcdef",
+        );
+        // 相同字段产生完全一致摘要
+        assert_eq!(d1, d2);
+
+        // 拼接边界不同（防字段拼接碰撞）必须产生不同摘要
+        let d3 = compute_config_digest(
+            "100001",
+            &["tcp://203.0.113.10:21119".to_owned()],
+            "mesh-",
+            "a0123456789abcdef",
+        );
+        assert_ne!(d1, d3);
+    }
 
     #[test]
     fn embedded_p2p_enabled_by_default_and_disabled_only_explicitly() {

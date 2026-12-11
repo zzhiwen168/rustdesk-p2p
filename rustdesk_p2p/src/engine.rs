@@ -136,6 +136,8 @@ pub struct EngineStatus {
     pub public_ipv4: Option<String>,
     pub peers: Vec<PeerLinkStatus>,
     pub raw_error: Option<String>,
+    /// 当前仍在建连（pending）或活跃转发中的控制端 P2P 隧道数（基于 Semaphore RAII 精确计数，供空闲省电判断）
+    pub active_client_tunnels: usize,
 }
 
 /// 将任意 RustDesk 设备 ID 确定性映射为 `10.144.x.y` 虚拟 IPv4（仅作覆盖网路由，不作身份认证）
@@ -433,7 +435,13 @@ impl P2pEngine {
             ));
         }
 
-        let protector = if config.bypass_tun_proxy {
+        // Android 端严格关闭物理网卡绑定（避免 SELinux 拦截与非 Root SO_BINDTODEVICE EPERM）
+        let effective_bypass_tun = if cfg!(target_os = "android") {
+            false
+        } else {
+            config.bypass_tun_proxy
+        };
+        let protector = if effective_bypass_tun {
             let p = PhysicalNicProtector::new(config.preferred_physical_nic.clone());
             set_native_socket_protector(Some(p.clone()));
             Some(p)
@@ -442,8 +450,10 @@ impl P2pEngine {
             None
         };
 
+        // Android 主控端使用 2 个工作线程即可满足高码率转发并显著降低后台功耗
+        let worker_threads = if cfg!(target_os = "android") { 2 } else { 4 };
         let runtime = Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(worker_threads)
             .thread_name("rustdesk-p2p")
             .enable_all()
             .build()
@@ -470,6 +480,7 @@ impl P2pEngine {
             local_virtual_ip,
             has_phys_nic,
             has_verified_ipv6,
+            cfg!(target_os = "android"),
         ) {
             Ok(s) => s,
             Err(e) => {
@@ -553,6 +564,7 @@ impl P2pEngine {
         virtual_ip: Ipv4Addr,
         has_phys_nic: bool,
         has_verified_ipv6: bool,
+        is_android: bool,
     ) -> Result<String> {
         let mut peers_block = String::new();
         for uri in &config.anchor_peers {
@@ -571,9 +583,15 @@ impl P2pEngine {
             }
         }
 
-        let use_easytier_bind_device = !(config.bypass_tun_proxy && has_phys_nic);
+        // Android 非 Root 环境严禁启用 SO_BINDTODEVICE（bind_device = false），同时关闭无用的 UPnP 映射
+        let use_easytier_bind_device = if is_android {
+            false
+        } else {
+            !(config.bypass_tun_proxy && has_phys_nic)
+        };
+        let disable_upnp = is_android;
         // 纯 IPv4 物理网卡（无已验证全局 IPv6 索引）时自动关闭 EasyTier IPv6 影子监听，避免 [::]:0 报错
-        let enable_ipv6 = if config.bypass_tun_proxy && has_phys_nic {
+        let enable_ipv6 = if !is_android && config.bypass_tun_proxy && has_phys_nic {
             has_verified_ipv6
         } else {
             true
@@ -612,7 +630,7 @@ disable_quic_input = {disable_quic}
 disable_udp_hole_punching = false
 disable_sym_hole_punching = false
 disable_tcp_hole_punching = false
-disable_upnp = false
+disable_upnp = {disable_upnp}
 latency_first = true
 multi_thread = true
 enable_encryption = true
@@ -625,6 +643,7 @@ enable_encryption = true
             quic = config.enable_quic_proxy,
             disable_kcp = !config.enable_kcp_proxy,
             disable_quic = !config.enable_quic_proxy,
+            disable_upnp = disable_upnp,
         ))
     }
 
@@ -1240,6 +1259,8 @@ enable_encryption = true
             .as_ref()
             .map(|p| p.snapshot())
             .unwrap_or((None, false));
+        let active_client_tunnels = MAX_CLIENT_CONCURRENT_CONNS
+            .saturating_sub(self.client_tunnel_quota.available_permits());
         let mut status = EngineStatus {
             running: self.running.load(Ordering::Acquire),
             local_id: self.config.local_id.clone(),
@@ -1250,6 +1271,7 @@ enable_encryption = true
             public_ipv4: None,
             peers: Vec::new(),
             raw_error: None,
+            active_client_tunnels,
         };
 
         let mgr = self.manager.clone();
@@ -1705,6 +1727,7 @@ mod tests {
             Ipv4Addr::new(10, 144, 1, 2),
             true,
             false,
+            false,
         )
         .unwrap();
         assert!(toml_v4_only.contains("enable_ipv6 = false"));
@@ -1718,10 +1741,30 @@ mod tests {
             Ipv4Addr::new(10, 144, 1, 2),
             true,
             true,
+            false,
         )
         .unwrap();
         assert!(toml_dual.contains("enable_ipv6 = true"));
         let parsed_dual = TomlConfigLoader::new_from_str(&toml_dual).unwrap();
         assert!(parsed_dual.get_flags().enable_ipv6);
+
+        // Android 模式下必须强制 bind_device = false 且 disable_upnp = true，避免非 Root SO_BINDTODEVICE 报错
+        let toml_android = P2pEngine::build_easytier_toml(
+            &cfg,
+            "rd-p2p-100000002",
+            "rd-100000002",
+            Ipv4Addr::new(10, 144, 1, 2),
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(toml_android.contains("bind_device = false"));
+        assert!(toml_android.contains("disable_upnp = true"));
+        assert!(toml_android.contains("enable_ipv6 = true"));
+        let parsed_android = TomlConfigLoader::new_from_str(&toml_android).unwrap();
+        assert!(!parsed_android.get_flags().bind_device);
+        assert!(parsed_android.get_flags().disable_upnp);
+        assert!(parsed_android.get_flags().enable_ipv6);
     }
 }

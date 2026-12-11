@@ -8,15 +8,17 @@
 //! 3. 切网/接口变更时自动重置业务绑定状态，且按 `(refresh_epoch, nic_index)` 归档绑定结果，
 //!    防止过期 socket 的绑定结果覆盖新切换网卡的遥测状态。
 
+#[cfg(not(target_os = "android"))]
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::{
     io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, UdpSocket},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use easytier::socket_protector::NativeSocketProtector;
+#[cfg(not(target_os = "android"))]
 use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
@@ -24,8 +26,10 @@ use serde::Serialize;
 const NIC_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 const NIC_DEGRADED_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const NIC_FORCE_REFRESH_COALESCE: Duration = Duration::from_secs(1);
+#[cfg(not(target_os = "android"))]
 const ROUTE_PROBE_IPV4: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(111, 206, 174, 3), 3478);
 
+#[cfg(not(target_os = "android"))]
 const VIRTUAL_NIC_KEYWORDS: &[&str] = &[
     "meta",
     "clash",
@@ -79,6 +83,7 @@ struct CachedNicState {
     last_bind_error: Option<String>,
 }
 
+#[cfg(not(target_os = "android"))]
 fn is_ignored_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
     ip.is_loopback()
@@ -88,6 +93,7 @@ fn is_ignored_ipv4(ip: Ipv4Addr) -> bool {
         || (octets[0] == 10 && octets[1] == 144)
 }
 
+#[cfg(not(target_os = "android"))]
 fn is_global_ipv6(ip: Ipv6Addr) -> bool {
     let seg0 = ip.segments()[0];
     !ip.is_loopback()
@@ -96,6 +102,7 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
         && (seg0 & 0xfe00) != 0xfc00
 }
 
+#[cfg(not(target_os = "android"))]
 fn is_virtual_nic_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     VIRTUAL_NIC_KEYWORDS.iter().any(|kw| lower.contains(kw))
@@ -127,7 +134,7 @@ fn verify_ipv4_egress_route(if_index: u32, valid_v4s: &[Ipv4Addr]) -> Option<Ipv
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "android")))]
 fn verify_ipv4_egress_route(_if_index: u32, valid_v4s: &[Ipv4Addr]) -> Option<Ipv4Addr> {
     valid_v4s.first().copied()
 }
@@ -152,12 +159,19 @@ fn resolve_ipv6_interface_index(v6_ip: Ipv6Addr, candidate_index: u32) -> Option
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "android")))]
 fn resolve_ipv6_interface_index(_v6_ip: Ipv6Addr, candidate_index: u32) -> Option<u32> {
     Some(candidate_index)
 }
 
+/// Android 11+ SELinux 限制普通 App 通过 netlink 枚举网卡，且移动端纯用户态直接遵循系统路由，不启用物理网卡绑定
+#[cfg(target_os = "android")]
+pub fn detect_physical_nic(_preferred_name: Option<&str>) -> Option<PhysicalNicInfo> {
+    None
+}
+
 /// 自动探测当前系统中最适合作为 P2P 物理出口的网卡（支持多地址接口、独立 IPv6 索引与外部显式网卡名覆盖）
+#[cfg(not(target_os = "android"))]
 pub fn detect_physical_nic(preferred_name: Option<&str>) -> Option<PhysicalNicInfo> {
     let ifaces = NetworkInterface::show().ok()?;
     let mut candidates: Vec<(i32, PhysicalNicInfo)> = Vec::new();
