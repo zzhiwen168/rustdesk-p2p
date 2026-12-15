@@ -78,4 +78,7 @@ pub mod privacy_mode;
 pub mod virtual_display_manager;
 
 mod kcp_stream;
+pub(crate) mod p2p_config;
 pub(crate) mod p2p_bridge;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) mod p2p_ipc;

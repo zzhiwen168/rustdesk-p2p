@@ -60,3 +60,5 @@ flutter/web/
 /third_party/libdrmtap/
 # Local git worktrees
 .worktrees/
+# EasyTier upstream checkout materialized at CI build time for audited patch
+/.easytier-upstream/

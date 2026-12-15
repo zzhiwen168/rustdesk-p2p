@@ -1986,6 +1986,7 @@ impl Connection<'_> {
         }
         self.lr.trusted_device_v2_token.clear();
         self.authorized = true;
+        release_pending_cm_approval(self.inner.id());
         self.unauthorized_id = None;
         // One-time means gone once it has let a peer in, not once that peer
         // leaves. This session's later logins come in on the password the
@@ -2483,9 +2484,30 @@ impl Connection<'_> {
             && crate::get_builtin_option(keys::OPTION_ONE_WAY_FILE_TRANSFER) != "Y"
     }
 
-    fn try_start_cm(&mut self, peer_id: String, name: String, authorized: bool) {
+    fn try_start_cm(&mut self, peer_id: String, name: String, authorized: bool) -> bool {
+        let conn_id = self.inner.id();
+        if !authorized && !peer_id.trim().is_empty() {
+            let dedup_key = format!(
+                "{}:{}:{}:{}:{}",
+                peer_id.trim(),
+                self.file_transfer.is_some(),
+                self.view_camera,
+                self.terminal,
+                self.port_forward_address
+            );
+            if !claim_pending_cm_approval(&dedup_key, conn_id) {
+                log::info!(
+                    "受控端检测到来自同一控制端 {} 的重复未授权连接 (conn_id={})，拒绝重复审批并关闭重复连接",
+                    peer_id,
+                    conn_id
+                );
+                return false;
+            }
+        } else if authorized {
+            release_pending_cm_approval(conn_id);
+        }
         self.send_to_cm(ipc::Data::Login {
-            id: self.inner.id(),
+            id: conn_id,
             is_file_transfer: self.file_transfer.is_some(),
             is_view_camera: self.view_camera,
             is_terminal: self.terminal,
@@ -2505,6 +2527,7 @@ impl Connection<'_> {
             privacy_mode: self.privacy_mode,
             from_switch: self.from_switch,
         });
+        true
     }
 
     #[inline]
@@ -3180,7 +3203,13 @@ impl Connection<'_> {
                         return keep_alive;
                     }
                 }
-                self.try_start_cm(lr.my_id, lr.my_name, false);
+                if !self.try_start_cm(lr.my_id, lr.my_name, false) {
+                    self.send_login_error_before_close(
+                        "Another authorization request is already pending",
+                    )
+                    .await;
+                    return false;
+                }
                 if hbb_common::get_version_number(&lr.version)
                     >= hbb_common::get_version_number("1.2.0")
                 {
@@ -3192,7 +3221,13 @@ impl Connection<'_> {
                 if !self.send_logon_response_and_keep_alive().await {
                     return false;
                 }
-                self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), self.authorized);
+                if !self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), self.authorized) {
+                    self.send_login_error_before_close(
+                        "Another authorization request is already pending",
+                    )
+                    .await;
+                    return false;
+                }
             } else if lr.password.is_empty() {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
@@ -3201,7 +3236,13 @@ impl Connection<'_> {
                         return keep_alive;
                     }
                 }
-                self.try_start_cm(lr.my_id, lr.my_name, false);
+                if !self.try_start_cm(lr.my_id, lr.my_name, false) {
+                    self.send_login_error_before_close(
+                        "Another authorization request is already pending",
+                    )
+                    .await;
+                    return false;
+                }
             } else {
                 let (failure, res) = self.check_failure(0).await;
                 if !res {
@@ -3212,7 +3253,9 @@ impl Connection<'_> {
                     self.check_update_temporary_password(false);
                     self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
                         .await;
-                    self.try_start_cm(lr.my_id, lr.my_name, false);
+                    if !self.try_start_cm(lr.my_id, lr.my_name, false) {
+                        return false;
+                    }
                 } else {
                     self.update_failure_with_scope(failure, true, 0, FailureScope::Default);
                     if !self.begin_trusted_device().await {
@@ -3221,7 +3264,13 @@ impl Connection<'_> {
                     if !self.send_logon_response_and_keep_alive().await {
                         return false;
                     }
-                    self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
+                    if !self.try_start_cm(lr.my_id, lr.my_name, self.authorized) {
+                        self.send_login_error_before_close(
+                            "Another authorization request is already pending",
+                        )
+                        .await;
+                        return false;
+                    }
                 }
             }
         } else if let Some(message::Union::Auth2fa(tfa)) = msg.union {
@@ -3247,11 +3296,17 @@ impl Connection<'_> {
                         if !self.send_logon_response_and_keep_alive().await {
                             return false;
                         }
-                        self.try_start_cm(
+                        if !self.try_start_cm(
                             self.lr.my_id.to_owned(),
                             self.lr.my_name.to_owned(),
                             self.authorized,
-                        );
+                        ) {
+                            self.send_login_error_before_close(
+                                "Another authorization request is already pending",
+                            )
+                            .await;
+                            return false;
+                        }
                     } else {
                         self.update_failure(failure, false, 1);
                         self.send_login_error(crate::client::LOGIN_MSG_2FA_WRONG)
@@ -3308,11 +3363,17 @@ impl Connection<'_> {
                             if !self.send_logon_response_and_keep_alive().await {
                                 return false;
                             }
-                            self.try_start_cm(
+                            if !self.try_start_cm(
                                 lr.my_id.clone(),
                                 lr.my_name.clone(),
                                 self.authorized,
-                            );
+                            ) {
+                                self.send_login_error_before_close(
+                                    "Another authorization request is already pending",
+                                )
+                                .await;
+                                return false;
+                            }
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
                             self.try_start_cm_ipc();
                         }
@@ -7002,6 +7063,7 @@ impl Default for PortableState {
 
 impl Drop for Connection<'_> {
     fn drop(&mut self) {
+        release_pending_cm_approval(self.inner.id());
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.release_pressed_modifiers();
 
@@ -7026,6 +7088,31 @@ extern "C" fn connection_shutdown_hook() {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         *WALLPAPER_REMOVER.lock().unwrap() = None;
+    }
+}
+
+/// 受控端待审批连接生命周期去重表：严格绑定到 `Connection` 实例的真实存活周期
+/// （在 `self.authorized = true` 授权生效或 `Drop for Connection` 断开时精确释放，不设固定 TTL），
+/// 同一控制端已有活跃待审批连接时，新到的重复未授权连接将被明确拒绝并关闭，彻底杜绝双弹窗与超时抢占。
+static PENDING_CM_APPROVALS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, i32>>> =
+    std::sync::OnceLock::new();
+
+fn claim_pending_cm_approval(dedup_key: &str, conn_id: i32) -> bool {
+    let map = PENDING_CM_APPROVALS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing_id) = g.get(dedup_key) {
+        if *existing_id != conn_id {
+            return false;
+        }
+    }
+    g.insert(dedup_key.to_owned(), conn_id);
+    true
+}
+
+fn release_pending_cm_approval(conn_id: i32) {
+    if let Some(map) = PENDING_CM_APPROVALS.get() {
+        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|_, id| *id != conn_id);
     }
 }
 

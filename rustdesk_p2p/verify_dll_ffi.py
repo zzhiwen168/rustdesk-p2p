@@ -93,6 +93,40 @@ def bind_api(lib: ctypes.CDLL) -> None:
     lib.rd_p2p_virtual_ip_for_id.argtypes = [ctypes.c_char_p]
     lib.rd_p2p_virtual_ip_for_id.restype = ctypes.c_void_p
 
+    lib.rd_p2p_stream_open.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.rd_p2p_stream_open.restype = ctypes.c_int
+
+    lib.rd_p2p_stream_read.argtypes = [
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.rd_p2p_stream_read.restype = ctypes.c_int
+
+    lib.rd_p2p_stream_write.argtypes = [
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.rd_p2p_stream_write.restype = ctypes.c_int
+
+    lib.rd_p2p_stream_shutdown.argtypes = [ctypes.c_uint64]
+    lib.rd_p2p_stream_shutdown.restype = ctypes.c_int
+
+    lib.rd_p2p_stream_close.argtypes = [ctypes.c_uint64]
+    lib.rd_p2p_stream_close.restype = ctypes.c_int
+
+    lib.rd_p2p_list_physical_nics_json.argtypes = []
+    lib.rd_p2p_list_physical_nics_json.restype = ctypes.c_void_p
+
     lib.rd_p2p_get_status_json.argtypes = []
     lib.rd_p2p_get_status_json.restype = ctypes.c_void_p
 
@@ -152,10 +186,24 @@ def main() -> int:
 
     bg_procs = []
     try:
-        # 1. ABI 版本契约校验与未启动态安全返回校验
+        # 1. ABI v2 版本契约校验与未启动态安全返回校验
         abi_ver = lib.rd_p2p_abi_version()
         print(f"[2/9] ABI 版本校验: rd_p2p_abi_version() = {abi_ver}")
-        require(abi_ver == 1, f"期望 ABI 版本 1，实际 {abi_ver}")
+        require(abi_ver == 2, f"期望 ABI 版本 2，实际 {abi_ver}")
+
+        nics_list = json.loads(take_str(lib.rd_p2p_list_physical_nics_json()))
+        require(isinstance(nics_list, list), f"物理网卡列表返回值应为 JSON 数组，实际 {type(nics_list)}")
+        print(f"      物理网卡枚举成功: count={len(nics_list)}")
+
+        idle_sid = ctypes.c_uint64(0)
+        require(
+            lib.rd_p2p_stream_open(b"100000002", 1000, ctypes.byref(idle_sid)) == -1,
+            "未启动时 stream_open 应返回 -1",
+        )
+        require(
+            lib.rd_p2p_stream_close(999999) == 0,
+            "未启动时 stream_close 应幂等返回 0",
+        )
 
         st_idle = json.loads(take_str(lib.rd_p2p_get_status_json()))
         require(st_idle.get("running") is False, f"未启动时状态应为 running=false，实际 {st_idle}")
@@ -194,6 +242,33 @@ def main() -> int:
         err_revoked = take_str(lib.rd_p2p_get_last_error())
         print(f"      撤销密钥拦截: rc={rc_revoked}, msg={err_revoked}")
         require(rc_revoked == -1 and len(err_revoked) > 0, "已撤销公开示例密钥未被拒绝")
+
+        # 显式指定不存在物理网卡必须 Fail-Closed 拒绝启动，严禁静默回退
+        fail_closed_cfg = json.dumps({
+            "local_id": "100000001-failclosed",
+            "anchor_peers": ["udp://203.0.113.10:21119"],
+            "network_name": "rustdesk-p2p-test",
+            "network_secret": "0123456789abcdef01234567",
+            "egress_policy": "force_physical_interface",
+            "preferred_physical_nic": "__nonexistent_nic_guard__",
+        }).encode("utf-8")
+        rc_fc = lib.rd_p2p_start_with_len(fail_closed_cfg, len(fail_closed_cfg))
+        err_fc = take_str(lib.rd_p2p_get_last_error())
+        print(f"      指定不存在物理口 Fail-Closed 拦截: rc={rc_fc}, msg={err_fc}")
+        require(rc_fc == -1 and len(err_fc) > 0, "指定不存在物理网卡未 Fail-Closed 拦截")
+
+        # 物理出口模式禁止连接 198.18.0.0/15 Fake-IP 锚点
+        fake_ip_cfg = json.dumps({
+            "local_id": "100000001-fakeip",
+            "anchor_peers": ["udp://198.18.0.66:21119"],
+            "network_name": "rustdesk-p2p-test",
+            "network_secret": "0123456789abcdef01234567",
+            "egress_policy": "bypass_local_proxy_tun",
+        }).encode("utf-8")
+        rc_fake = lib.rd_p2p_start_with_len(fake_ip_cfg, len(fake_ip_cfg))
+        err_fake = take_str(lib.rd_p2p_get_last_error())
+        print(f"      物理出口 Fake-IP 锚点拦截: rc={rc_fake}, msg={err_fake}")
+        require(rc_fake == -1 and len(err_fake) > 0, "物理出口 Fake-IP 锚点未被拒绝")
 
         # 3. 确定性虚拟 IP 映射 + LAST_ERROR 失败后成功清空与多线程隔离验证
         vip_a = take_str(lib.rd_p2p_virtual_ip_for_id(b"100000001"))

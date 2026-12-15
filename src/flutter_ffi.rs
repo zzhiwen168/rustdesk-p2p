@@ -3063,6 +3063,73 @@ pub fn session_get_common(
     }
 }
 
+pub fn main_p2p_get_dashboard_json() -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        crate::p2p_ipc::get_dashboard_json_sync()
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        r#"{"mode":"unsupported","service_connected":false,"has_dll":false,"enabled":false,"profiles":[],"physical_nics":[]}"#.to_owned()
+    }
+}
+
+pub fn main_p2p_open_admin_manager() -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        match crate::p2p_ipc::launch_uac_admin_dialog() {
+            Ok(true) => "".to_owned(),
+            Ok(false) => "用户取消了管理员 UAC 授权".to_owned(),
+            Err(err) => err,
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        "当前平台不支持 Windows UAC 提权配置管理器".to_owned()
+    }
+}
+
+pub fn main_p2p_portable_apply_action(action_json: String) -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        match crate::p2p_ipc::portable_apply_action_json(&action_json) {
+            Ok(dashboard_json) => {
+                let dashboard: serde_json::Value =
+                    serde_json::from_str(&dashboard_json).unwrap_or_default();
+                serde_json::json!({
+                    "ok": true,
+                    "dashboard": dashboard
+                })
+                .to_string()
+            }
+            Err(err) => serde_json::json!({
+                "ok": false,
+                "error": err
+            })
+            .to_string(),
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = action_json;
+        r#"{"ok":false,"error":"当前平台不支持便携版 P2P 配置写入"}"#.to_owned()
+    }
+}
+
+pub fn main_p2p_get_video_quality_preset() -> SyncReturn<String> {
+    SyncReturn(
+        crate::p2p_config::VideoQualityPreset::current()
+            .as_str()
+            .to_owned(),
+    )
+}
+
+pub fn main_p2p_set_video_quality_preset(preset: String) -> SyncReturn<String> {
+    let parsed = crate::p2p_config::VideoQualityPreset::from_str_lossy(&preset);
+    crate::p2p_config::VideoQualityPreset::set_current(parsed);
+    SyncReturn(parsed.as_str().to_owned())
+}
+
 #[cfg(target_os = "android")]
 pub mod server_side {
     use hbb_common::{config, log};

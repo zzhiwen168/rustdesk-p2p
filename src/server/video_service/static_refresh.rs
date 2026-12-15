@@ -189,11 +189,16 @@ impl<'a> StaticRefresh<'a> {
         frame_controller: &mut VideoFrameController,
     ) -> ResultType<()> {
         let spf = spf.max(Duration::from_secs(1) / MAX_REPEAT_FPS);
-        self.repeat_output_limit = self.repeat_output_limit.max(max_repeat_frames(
+        let mut budget = max_repeat_frames(
             self.codec_format,
             quality,
             self.hardware_backend,
-        ));
+        );
+        // 清晰文字档下为静止文本画面追加 30% 精细化预算（默认标准档完全保持原表值不变）
+        if scrap::codec::p2p_crisp_text_enabled() && quality >= BR_BALANCED && budget > 0 {
+            budget = budget.saturating_add((budget * 3) / 10);
+        }
+        self.repeat_output_limit = self.repeat_output_limit.max(budget);
         if !self.source.is_monitor()
             || self.codec_format == CodecFormat::AV1
             || !self.source_ready
@@ -209,10 +214,15 @@ impl<'a> StaticRefresh<'a> {
                 let elapsed = self.last_encode.elapsed();
                 #[cfg(test)]
                 let elapsed = self.elapsed_since_encode;
+                let initial_wait = if scrap::codec::p2p_crisp_text_enabled() {
+                    Duration::from_millis(50)
+                } else {
+                    INITIAL_REPEAT_INTERVAL
+                };
                 let interval = if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9)
                     || (self.repeat_output_counter == 0 && self.repeat_no_outputs == 0)
                 {
-                    INITIAL_REPEAT_INTERVAL.max(spf)
+                    initial_wait.max(spf)
                 } else {
                     spf
                 };

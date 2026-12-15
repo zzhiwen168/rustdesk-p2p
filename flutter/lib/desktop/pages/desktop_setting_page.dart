@@ -13,6 +13,7 @@ import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/page_body.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_keyboard_shortcuts_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
+import 'package:flutter_hbb/desktop/widgets/p2p_settings_card.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/mobile/widgets/dialog.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -1834,6 +1835,12 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
           network(context),
         ]),
       ),
+      if (!isWeb)
+        P2pSettingsCard(
+          accentColor: _accentColor,
+          cardWidth: _kCardFixedWidth,
+          leftMargin: _kCardLeftMargin,
+        ),
     ]).marginOnly(bottom: _kListViewBottomMargin);
   }
 
@@ -2037,6 +2044,7 @@ class _DisplayState extends State<_Display> {
       viewStyle(context),
       scrollStyle(context),
       imageQuality(context),
+      if (!isWeb) p2pVideoQualityPreset(context),
       codec(context),
       if (isDesktop) trackpadSpeed(context),
       if (shouldShowKeyboardModeSetting()) keyboardMode(),
@@ -2148,6 +2156,38 @@ class _DisplayState extends State<_Display> {
         offstage: groupValue != kRemoteImageQualityCustom,
         child: customImageQualitySetting(),
       )
+    ]);
+  }
+
+  Widget p2pVideoQualityPreset(BuildContext context) {
+    final current = bind.mainP2pGetVideoQualityPreset();
+    void onChanged(String value) {
+      bind.mainP2pSetVideoQualityPreset(preset: value);
+      setState(() {});
+    }
+
+    return _Card(title: 'P2P 画质与清晰度增强档位', children: [
+      _Radio(
+        context,
+        value: 'standard',
+        groupValue: current,
+        label: '标准兼容档（默认：沿用保守码率上限，兼顾弱网）',
+        onChanged: onChanged,
+      ),
+      _Radio(
+        context,
+        value: 'high_quality_p2p',
+        groupValue: current,
+        label: 'P2P 高清增强档（1080p 8Mbps / 2K 12Mbps / 4K 20Mbps，拥塞优先）',
+        onChanged: onChanged,
+      ),
+      _Radio(
+        context,
+        value: 'crisp_text',
+        groupValue: current,
+        label: '清晰文字档（加强静止文字刷新并按能力与耗时门控软编 I444）',
+        onChanged: onChanged,
+      ),
     ]);
   }
 

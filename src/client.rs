@@ -436,6 +436,24 @@ impl Client {
         if config::is_incoming_only() && !is_switch_sides_back(conn_type, &interface).await {
             bail!("Incoming only mode");
         }
+        // 在 IP/域名直连与强制中继分支之前优先判定 StrictOverlay 策略，并一次性缓存 force_relay 快照消除 TOCTOU
+        let force_relay_snapshot = interface.is_force_relay();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let initial_p2p_query = crate::p2p_ipc::query_peer_state(peer).await;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if initial_p2p_query.routing_mode
+            == crate::p2p_config::RoutingSecurityMode::StrictOverlay
+        {
+            if hbb_common::is_ip_str(peer) || hbb_common::is_domain_port_str(peer) {
+                bail!(
+                    "已启用强制 EasyTier 双层加密模式（StrictOverlay），拒绝裸 IP/域名直连 {}",
+                    peer
+                );
+            }
+            if force_relay_snapshot {
+                bail!("已启用强制 EasyTier 双层加密模式（StrictOverlay），与“强制中继”冲突，已拒绝降级");
+            }
+        }
         // to-do: remember the port for each peer, so that we can retry easier
         if hbb_common::is_ip_str(peer) {
             return Ok((
@@ -489,156 +507,87 @@ impl Client {
             }
         };
 
-        // 优先尝试嵌入式 EasyTier P2P 通道（所有同步 FFI 阻塞调用均放进 spawn_blocking，不阻塞 RustDesk 异步执行器）。
-        // 建隧道的同时并发向 hbbs 拉取对端官方签名公钥 SignedIdPk，并在 P2P 隧道上执行完整原生 secure_connection，
-        // 实现「EasyTier 48位密钥加密 + RustDesk 原生 hbbs 公钥验签与独立会话密钥」真双层端到端加密（绿盾牌、零弹窗）。
-        // 任何验签失败、对端旧版不响应公钥握手或隧道异常均 fail-closed 放弃并自动回落原生连接，绝不静默降级为非加密直连。
-        let p2p_started = if !interface.is_force_relay() {
-            tokio::task::spawn_blocking(|| crate::p2p_bridge::ensure_started(false))
-                .await
-                .unwrap_or(false)
+        // V2 单协调器并发竞速与路由安全模式分派：
+        // 1. StrictOverlay（强制隧道模式）：严禁回落原生直连或中继，强制通过系统服务/便携版零回环 EasyTier 通道，
+        //    并发单次向 hbbs 拉取 SignedIdPk 并强制完成原生端到端公钥验签（双层加密），任何失败均 Fail-Closed 中止。
+        // 2. SmartHybrid（默认智能融合）：零串行等待，直接复用下方唯一一次 hbbs PunchHoleRequest 协调，
+        //    将 EasyTier 零回环候选分支并入传输竞速队列（同局域网让原生直连领先 120ms，跨公网 0ms 并发竞速），
+        //    仅唯一胜出流执行 secure_connection 与后续 LoginRequest，彻底消除双信令与双弹窗。
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let easytier_eligible: bool = if initial_p2p_query.routing_mode
+            == crate::p2p_config::RoutingSecurityMode::StrictOverlay
+            || !force_relay_snapshot
+        {
+            let mut query = initial_p2p_query;
+            if query.routing_mode == crate::p2p_config::RoutingSecurityMode::StrictOverlay {
+                if !query.service_available {
+                    bail!(
+                        "已启用强制 EasyTier 双层加密模式（StrictOverlay），但系统服务 P2P 引擎未运行，已拒绝降级为原生连接"
+                    );
+                }
+                if query.peer_state <= 0 && !query.is_warm {
+                    for _ in 0..15 {
+                        hbb_common::sleep(0.2).await;
+                        query = crate::p2p_ipc::query_peer_state(peer).await;
+                        if query.peer_state > 0 {
+                            break;
+                        }
+                    }
+                }
+                if query.peer_state <= 0 {
+                    bail!(
+                        "已启用强制 EasyTier 双层加密模式（StrictOverlay），对端 {} 当前未在 P2P 加速网络中上线，已拒绝回落原生连接",
+                        peer
+                    );
+                }
+                let switch_code = interface.get_switch_code();
+                let (dial_res, signed_pk_res) = tokio::join!(
+                    crate::p2p_ipc::dial_peer_zero_loopback(peer),
+                    Self::fetch_peer_signed_pk_from_hbbs(
+                        peer,
+                        key,
+                        token,
+                        conn_type,
+                        switch_code,
+                        &rendezvous_server,
+                        &servers,
+                    )
+                );
+                let (mut stream, dialed_state) =
+                    dial_res.map_err(|e| anyhow!("StrictOverlay 零回环 P2P 拨号失败: {}", e))?;
+                let signed_id_pk = signed_pk_res
+                    .map_err(|e| anyhow!("StrictOverlay 获取 hbbs 签名公钥失败: {}", e))?;
+                if signed_id_pk.is_empty() {
+                    bail!("StrictOverlay 未收到对端有效 hbbs 签名公钥，拒绝非验签连接");
+                }
+                let verified_pk = Self::secure_connection(peer, signed_id_pk, key, &mut stream)
+                    .await
+                    .map_err(|e| anyhow!("StrictOverlay 原生端到端公钥握手失败: {}", e))?;
+                if !stream.is_secured() {
+                    bail!("StrictOverlay 端到端加密协商未生效，已中止连接");
+                }
+                let label = if dialed_state == 2 {
+                    "EasyTier-P2P(双层加密)"
+                } else {
+                    "EasyTier-P2P(双层加密·升级中)"
+                };
+                log::info!(
+                    "已通过 StrictOverlay 零回环双层端到端加密连通 {} (mode={}, hbbs_verified=true)",
+                    peer,
+                    label
+                );
+                return Ok((
+                    (stream, true, verified_pk, None, label),
+                    (0, "".to_owned()),
+                    false,
+                ));
+            }
+            query.service_available && query.peer_state > 0
         } else {
             false
         };
-        if p2p_started {
-            let peer_owned = peer.to_owned();
-            let mut state = tokio::task::spawn_blocking({
-                let p = peer_owned.clone();
-                move || crate::p2p_bridge::peer_state(&p)
-            })
-            .await
-            .unwrap_or(0);
-            if state <= 0 && !crate::p2p_bridge::is_warm() {
-                for _ in 0..15 {
-                    hbb_common::sleep(0.2).await;
-                    state = tokio::task::spawn_blocking({
-                        let p = peer_owned.clone();
-                        move || crate::p2p_bridge::peer_state(&p)
-                    })
-                    .await
-                    .unwrap_or(0);
-                    if state > 0 {
-                        break;
-                    }
-                }
-            }
-            if state > 0 {
-                let maybe_port = tokio::task::spawn_blocking({
-                    let p = peer_owned.clone();
-                    move || crate::p2p_bridge::open_client_tunnel(&p, true)
-                })
-                .await
-                .unwrap_or(None);
-                if let Some(local_port) = maybe_port {
-                    let local_endpoint = format!("127.0.0.1:{}", local_port);
-                    let switch_code = interface.get_switch_code();
-                    // 并发建隧道探活 + 向 hbbs 拉取对端官方签名公钥 SignedIdPk，不增加额外串行等待时间
-                    let (p2p_stream_res, signed_pk_res) = tokio::join!(
-                        async {
-                            let raw_tcp = tokio::time::timeout(
-                                std::time::Duration::from_millis(CONNECT_TIMEOUT),
-                                tokio::net::TcpStream::connect(local_endpoint.as_str()),
-                            )
-                            .await
-                            .map_err(|_| "连接本地 P2P 回环入口超时".to_owned())?
-                            .map_err(|e| format!("连接本地 P2P 回环入口失败: {e}"))?;
-                            let _ = raw_tcp.set_nodelay(true);
-                            let mut probe = [0u8; 1];
-                            let peeked = tokio::time::timeout(
-                                std::time::Duration::from_millis(2500),
-                                raw_tcp.peek(&mut probe),
-                            )
-                            .await
-                            .map_err(|_| {
-                                "等待受控端 RustDesk 协议首包超时（受控端服务可能尚未就绪）"
-                                    .to_owned()
-                            })?
-                            .map_err(|e| format!("探测受控端首包读取异常: {e}"))?;
-                            if peeked == 0 {
-                                return Err(
-                                    "受控端 RustDesk 本地服务未就绪或刚停服（认证前收到 EOF）"
-                                        .to_owned(),
-                                );
-                            }
-                            let peer_addr = raw_tcp.peer_addr().unwrap_or_else(|_| {
-                                std::net::SocketAddr::from(([127, 0, 0, 1], local_port))
-                            });
-                            Ok::<Stream, String>(Stream::Tcp(hbb_common::tcp::FramedStream::from(
-                                raw_tcp, peer_addr,
-                            )))
-                        },
-                        Self::fetch_peer_signed_pk_from_hbbs(
-                            peer,
-                            key,
-                            token,
-                            conn_type,
-                            switch_code,
-                            &rendezvous_server,
-                            &servers,
-                        )
-                    );
-                    match (p2p_stream_res, signed_pk_res) {
-                        (Ok(mut stream), Ok(signed_id_pk)) if !signed_id_pk.is_empty() => {
-                            match Self::secure_connection(peer, signed_id_pk, key, &mut stream)
-                                .await
-                            {
-                                Ok(Some(verified_pk)) if stream.is_secured() => {
-                                    let label = if state == 2 {
-                                        "EasyTier-P2P"
-                                    } else {
-                                        "EasyTier-P2P(Upgrading)"
-                                    };
-                                    log::info!(
-                                        "已通过嵌入式 P2P 双层端到端加密通道连通 {} (local={}, mode={}, hbbs_verified=true)",
-                                        peer,
-                                        local_endpoint,
-                                        label
-                                    );
-                                    return Ok((
-                                        (stream, true, Some(verified_pk), None, label),
-                                        (0, "".to_owned()),
-                                        false,
-                                    ));
-                                }
-                                Ok(_) => {
-                                    log::warn!(
-                                        "嵌入式 P2P 通道 {} 未完成原生端到端密钥协商（对端可能为旧版或公钥不匹配），拒绝降级并自动回落原生连接",
-                                        peer
-                                    );
-                                }
-                                Err(err) => {
-                                    log::warn!(
-                                        "嵌入式 P2P 通道 {} 原生公钥握手失败，自动回落原生连接: {}",
-                                        peer,
-                                        err
-                                    );
-                                }
-                            }
-                        }
-                        (Err(err), _) => {
-                            log::warn!(
-                                "嵌入式 P2P 隧道连接 {} 失败，自动回落原生连接: {}",
-                                peer,
-                                err
-                            );
-                        }
-                        (_, Err(err)) => {
-                            log::warn!(
-                                "从 hbbs 拉取 {} 签名公钥失败，拒绝跳过验签并自动回落原生连接: {}",
-                                peer,
-                                err
-                            );
-                        }
-                        _ => {
-                            log::warn!(
-                                "hbbs 未返回 {} 的有效签名公钥，自动回落原生连接",
-                                peer
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let easytier_eligible: bool = false;
 
         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
         // be used, so probing v6 reachability is wasted work on every such connection.
@@ -704,6 +653,7 @@ impl Client {
             rendezvous_server.clone(),
             servers.clone(),
             contained,
+            easytier_eligible,
         );
         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
         // punch is off — it would reach `connect()` with nothing to try and just open a second
@@ -732,6 +682,7 @@ impl Client {
             rendezvous_server,
             servers,
             contained,
+            false,
         )
         .boxed();
         if has_webrtc_offerer {
@@ -958,6 +909,7 @@ impl Client {
         mut rendezvous_server: String,
         servers: Vec<String>,
         contained: bool,
+        easytier_eligible: bool,
     ) -> ResultType<(
         (
             Stream,
@@ -1277,6 +1229,25 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        if easytier_eligible && !interface.is_force_relay() {
+                            let peer_et = peer.clone();
+                            connect_futures.push(
+                                async move {
+                                    let (stream, st) =
+                                        crate::p2p_ipc::dial_peer_zero_loopback(&peer_et)
+                                            .await
+                                            .map_err(|e| anyhow!(e))?;
+                                    let label = if st == 2 {
+                                        "EasyTier-P2P(双层加密)"
+                                    } else {
+                                        "EasyTier-P2P(双层加密·升级中)"
+                                    };
+                                    Ok((stream, None, label, true))
+                                }
+                                .boxed(),
+                            );
+                        }
                         let fut = Self::create_relay(
                             &peer,
                             rr.uuid,
@@ -1357,7 +1328,9 @@ impl Client {
                         .await
                         {
                             Ok(pk) => pk,
-                            Err(e) if typ == "WebRTC" => {
+                            Err(e)
+                                if typ == "WebRTC" || typ.starts_with("EasyTier-P2P") =>
+                            {
                                 // WebRTC won the race but identity/DTLS binding failed. Fall back
                                 // to a freshly-coordinated relay (request_relay negotiates a new
                                 // uuid, immune to the raced create_relay having consumed the
@@ -1539,6 +1512,7 @@ impl Client {
                 webrtc_bridge_stop,
                 allow_tcp_punch,
                 &punch_type,
+                easytier_eligible,
             )
             .await?,
             (feedback, rendezvous_server),
@@ -1568,6 +1542,7 @@ impl Client {
         webrtc_bridge_stop: Option<oneshot::Sender<()>>,
         allow_tcp_punch: bool,
         punch_type: &str,
+        easytier_eligible: bool,
     ) -> ResultType<(
         Stream,
         bool,
@@ -1643,6 +1618,30 @@ impl Client {
                     let (conn, kcp, typ) =
                         udp_nat_connect(udp_socket_v6, "IPv6", connect_timeout).await?;
                     Ok((conn, kcp, typ, true))
+                }
+                .boxed(),
+            );
+        }
+        // SmartHybrid 单协调器并发竞速：将零回环 EasyTier-P2P 候选路径并入传输竞速队列；
+        // 同局域网（is_local）让原生直连获得 120ms 领先窗口，跨公网/CGNAT 则 0ms 同起跑线竞速。
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if easytier_eligible && !interface.is_force_relay() {
+            let peer_et = peer_id.to_owned();
+            let headstart_ms: u64 = if is_local { 120 } else { 0 };
+            direct_futures.push(
+                async move {
+                    if headstart_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(headstart_ms)).await;
+                    }
+                    let (stream, st) = crate::p2p_ipc::dial_peer_zero_loopback(&peer_et)
+                        .await
+                        .map_err(|e| anyhow!(e))?;
+                    let label = if st == 2 {
+                        "EasyTier-P2P(双层加密)"
+                    } else {
+                        "EasyTier-P2P(双层加密·升级中)"
+                    };
+                    Ok((stream, None, label, true))
                 }
                 .boxed(),
             );
@@ -1734,7 +1733,10 @@ impl Client {
         let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
-            Err(e) if typ == "WebRTC" && !relay_server.is_empty() => {
+            Err(e)
+                if (typ == "WebRTC" || typ.starts_with("EasyTier-P2P"))
+                    && !relay_server.is_empty() =>
+            {
                 // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
                 // coordinated relay instead of failing the whole attempt. The guard is dropped
                 // first so the bad pc is closed promptly.

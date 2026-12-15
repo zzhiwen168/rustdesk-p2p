@@ -174,9 +174,19 @@ fn resolve_p2p_config(
         network_name,
         network_secret,
         preferred_physical_nic: None,
+        egress_policy: Some(if bypass_tun {
+            rustdesk_p2p::physical_nic::EgressPolicy::BypassLocalProxyTun
+        } else {
+            rustdesk_p2p::physical_nic::EgressPolicy::SystemDefault
+        }),
         bypass_tun_proxy: bypass_tun,
         enable_kcp_proxy: false,
         enable_quic_proxy: false,
+        default_protocol: "udp".to_owned(),
+        enable_udp_fec: false,
+        dataplane_tcp_buffer_bytes: 1024 * 1024,
+        copy_buffer_bytes: 128 * 1024,
+        multi_thread_count: 4,
         stun_servers: Vec::new(),
     })
 }

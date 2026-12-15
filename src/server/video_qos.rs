@@ -82,6 +82,11 @@ struct UserDelay {
     samples_since_restore: Option<u8>,  // set by a restore, cleared once it proved stable
     stall_reference_fps: Option<u32>,   // fps when the outstanding probe passed two seconds
     startup_good_samples: u8,           // u8::MAX permanently ends startup acceleration
+    last_reply_at: Option<Instant>,     // 最近一次新鲜延迟回复时间，用于拦截陈旧反馈拉升码率
+    last_excess_ms: Option<u32>,        // 上一次新鲜回复的超额排队延迟
+    clean_non_rising_replies: u8,       // 连续低延迟且未上升的新鲜回复计数（条件快恢复门控）
+    clean_replies_in_window: u8,        // 当前 3 秒调码率窗口内新收到的清洁非上升回复数（防跨窗口复用）
+    window_had_congestion_or_spike: bool, // 当前 3 秒窗口内是否曾出现任意超阈/上升/探测超时尖峰（防后续低延迟覆盖污染窗口）
 }
 
 impl UserDelay {
@@ -297,6 +302,9 @@ pub struct VideoQoS {
     adjust_ratio_instant: Instant,
     abr_config: bool,
     first_reply_adjusts_ratio: bool, // false on Linux, where it can create vaapi twice
+    ratio_before_congestion: Option<f32>, // 拥塞前稳态码率比例，用于 80% 慢探顶边界
+    clean_recovery_windows: u8,      // 连续清洁非上升 3 秒窗口计数（>=2 才解锁条件快恢复）
+    recently_fast_recovered_windows: u8, // 独立记录近期快恢复观察窗口数（异常回复不清零，供确认拥塞时下调稳态预期防振荡）
     #[cfg(test)]
     test_now: Option<Instant>,
 }
@@ -312,6 +320,9 @@ impl Default for VideoQoS {
             adjust_ratio_instant: Instant::now(),
             abr_config: true,
             first_reply_adjusts_ratio: !cfg!(target_os = "linux"),
+            ratio_before_congestion: None,
+            clean_recovery_windows: 0,
+            recently_fast_recovered_windows: 0,
             #[cfg(test)]
             test_now: None,
         }
@@ -478,17 +489,39 @@ impl VideoQoS {
         // Calculate minimum acceptable delay-fps product
         let dividend_ms = DELAY_THRESHOLD_150MS * min_fps;
 
+        let now = self.now();
         let mut adjust_ratio = false;
         let mut reduce_bitrate = false;
+        let mut saw_unclean_reply = false;
         if let Some(user) = self.users.get_mut(&id) {
             let delay = delay.max(10);
             // The reply closes the outstanding probe, braked or not.
             user.delay.stall_ticks = 0;
+            user.delay.last_reply_at = Some(now);
             let braked = user.delay.stall_reference_fps.take().is_some();
             let old_avg_delay = user.delay.avg_delay();
             if !braked {
                 user.delay.rtt_calculator.update(delay);
             }
+            let fresh_excess =
+                delay.saturating_sub(user.delay.rtt_calculator.get_rtt().unwrap_or_default());
+            let non_rising = user
+                .delay
+                .last_excess_ms
+                .map(|prev| fresh_excess <= prev.saturating_add(15))
+                .unwrap_or(true);
+            if !braked && fresh_excess < 60 && non_rising {
+                user.delay.clean_non_rising_replies =
+                    user.delay.clean_non_rising_replies.saturating_add(1).min(10);
+                user.delay.clean_replies_in_window =
+                    user.delay.clean_replies_in_window.saturating_add(1).min(10);
+            } else {
+                user.delay.clean_non_rising_replies = 0;
+                user.delay.clean_replies_in_window = 0;
+                user.delay.window_had_congestion_or_spike = true;
+                saw_unclean_reply = true;
+            }
+            user.delay.last_excess_ms = Some(fresh_excess);
             user.delay.add_delay(delay);
             let mut avg_delay = user.delay.avg_delay();
             avg_delay = avg_delay.max(10);
@@ -580,6 +613,9 @@ impl VideoQoS {
                 self.ratio,
             );
         }
+        if saw_unclean_reply {
+            self.clean_recovery_windows = 0;
+        }
         self.adjust_fps();
         // A viewer's first reply is one more trigger of the periodic adjustment and
         // keeps its cooldown: a viewer joining right after a cut must not spend the
@@ -605,6 +641,9 @@ impl VideoQoS {
             return;
         }
         user.delay.stall_ticks = user.delay.stall_ticks.saturating_add(1);
+        user.delay.clean_non_rising_replies = 0;
+        user.delay.clean_replies_in_window = 0;
+        user.delay.window_had_congestion_or_spike = true;
         user.delay.add_delay(elapsed as u32);
         // Halve for every second the probe stays out beyond the first: two seconds
         // halve, three quarter, and so on down to the floor.
@@ -629,6 +668,7 @@ impl VideoQoS {
             "qos_trace t={} id={id} timeout={elapsed} fps={fps}",
             hbb_common::get_time()
         );
+        self.clean_recovery_windows = 0;
         self.adjust_fps();
     }
 }
@@ -745,8 +785,13 @@ impl VideoQoS {
             .filter_map(|u| u.delay.ratio_reduction())
             .reduce(f32::min);
         if reduction.is_none() && max_delay >= DELAY_THRESHOLD_150MS {
-            // Elevated but unconfirmed: no change, and no cooldown either, so a
-            // confirmation on the next reply is acted on at once.
+            // Elevated but unconfirmed: no change, reset recovery window streak, and no cooldown
+            // either so a confirmation on the next reply is acted on at once.
+            self.clean_recovery_windows = 0;
+            for user in self.users.values_mut() {
+                user.delay.clean_replies_in_window = 0;
+                user.delay.window_had_congestion_or_spike = false;
+            }
             self.reset_send_counters();
             return;
         }
@@ -755,7 +800,23 @@ impl VideoQoS {
         let current_ratio = self.ratio;
         let current_bitrate = self.bitrate();
 
-        // Calculate ratio for adding 150kbps bandwidth
+        // 检查延迟反馈新鲜度与无排队状态：任何用户存在陈旧反馈（>6s 未回报）或探测挂起时严禁抬升码率
+        let stale_or_stalled = self.users.values().any(|u| {
+            u.delay.stall_ticks > 0
+                || u.delay
+                    .last_reply_at
+                    .is_some_and(|ts| self.since(ts) > Duration::from_secs(6))
+        });
+        // 每个 3 秒窗口必须消费本窗口新收到的清洁非上升回复且整窗零尖峰/拥塞污染，杜绝旧回复复用或尖峰被末两次低延迟覆盖
+        let all_clean_non_rising = !stale_or_stalled
+            && !self.users.is_empty()
+            && self.users.values().all(|u| {
+                !u.delay.window_had_congestion_or_spike
+                    && u.delay.clean_non_rising_replies >= 2
+                    && u.delay.clean_replies_in_window >= 1
+            });
+
+        // Calculate ratio for adding 150kbps bandwidth (conservative baseline cap)
         let ratio_add_150kbps = if current_bitrate > 0 {
             Some((current_bitrate + 150) as f32 * current_ratio / current_bitrate as f32)
         } else {
@@ -770,27 +831,77 @@ impl VideoQoS {
         // Three bad replies in a row confirm congestion; with a bitrate-targeted
         // encoder the bitrate is then the only thing that drains the queue, so it
         // comes down hard.  Increases need every viewer below the threshold.
+        let mut fast_recovery_eligible = false;
         if let Some(factor) = reduction {
+            if self.recently_fast_recovered_windows > 0 {
+                // 快恢复后在观察窗内再次确认拥塞（即便期间曾冲顶清空旧记录），优先下调稳态预期防锯齿振荡
+                self.ratio_before_congestion = Some(current_ratio * 0.9);
+            } else if self.ratio_before_congestion.is_none() {
+                self.ratio_before_congestion = Some(current_ratio);
+            }
+            self.clean_recovery_windows = 0;
+            self.recently_fast_recovered_windows = 0;
             v = current_ratio * factor;
+        } else if stale_or_stalled {
+            // 反馈陈旧或探测在途：冻结码率上升，保持当前水位
+            self.clean_recovery_windows = 0;
         } else if max_delay < 50 {
             if dynamic_screen {
-                v = current_ratio * 1.15;
+                if all_clean_non_rising {
+                    self.clean_recovery_windows =
+                        self.clean_recovery_windows.saturating_add(1).min(10);
+                } else {
+                    self.clean_recovery_windows = 0;
+                }
+                let pre_steady = self
+                    .ratio_before_congestion
+                    .unwrap_or(target_ratio)
+                    .min(max);
+                if self.clean_recovery_windows >= 2 {
+                    fast_recovery_eligible = true;
+                    // 进入快恢复后开启 3 个窗口的防振荡观察期
+                    self.recently_fast_recovered_windows = 3;
+                    if current_ratio < pre_steady * 0.80 {
+                        v = (current_ratio * 1.30).min(pre_steady * 0.85);
+                    } else {
+                        v = current_ratio * 1.09;
+                    }
+                } else {
+                    self.recently_fast_recovered_windows =
+                        self.recently_fast_recovered_windows.saturating_sub(1);
+                    v = current_ratio * 1.15;
+                }
+            } else {
+                // 静态无负载窗口不可保留旧的快恢复计数，同时递减近期快恢复观察期避免过期残留
+                self.clean_recovery_windows = 0;
+                self.recently_fast_recovered_windows =
+                    self.recently_fast_recovered_windows.saturating_sub(1);
             }
         } else if max_delay < 100 {
+            self.clean_recovery_windows = 0;
+            self.recently_fast_recovered_windows =
+                self.recently_fast_recovered_windows.saturating_sub(1);
             if dynamic_screen {
                 v = current_ratio * 1.1;
             }
-        } else if dynamic_screen {
-            v = current_ratio * 1.05;
+        } else {
+            self.clean_recovery_windows = 0;
+            self.recently_fast_recovered_windows =
+                self.recently_fast_recovered_windows.saturating_sub(1);
+            if dynamic_screen {
+                v = current_ratio * 1.05;
+            }
         }
 
-        // Limit quality increase rate for better stability
-        if let Some(ratio_add_150kbps) = ratio_add_150kbps {
-            if v > ratio_add_150kbps
-                && ratio_add_150kbps > current_ratio
-                && current_ratio >= BR_SPEED
-            {
-                v = ratio_add_150kbps;
+        // 未解锁条件快恢复时仍维持 150kbps/3s 保守上限；解锁条件快恢复时由上方分层斜率控速
+        if !fast_recovery_eligible {
+            if let Some(ratio_add_150kbps) = ratio_add_150kbps {
+                if v > ratio_add_150kbps
+                    && ratio_add_150kbps > current_ratio
+                    && current_ratio >= BR_SPEED
+                {
+                    v = ratio_add_150kbps;
+                }
             }
         }
 
@@ -810,6 +921,13 @@ impl VideoQoS {
             }
         }
         self.ratio = v.clamp(min, max);
+        if self.ratio >= max * 0.99 {
+            self.ratio_before_congestion = None;
+        }
+        for user in self.users.values_mut() {
+            user.delay.clean_replies_in_window = 0;
+            user.delay.window_had_congestion_or_spike = false;
+        }
         self.reset_send_counters();
         self.adjust_ratio_instant = self.now();
     }
@@ -967,6 +1085,94 @@ mod tests {
         );
         qos.user_network_delay(1, 10);
         assert_eq!(qos.fps(), FPS, "ordinary recovery can still reach the cap");
+    }
+
+    #[test]
+    fn stale_feedback_blocks_bitrate_ramp_up() {
+        let mut qos = stable_qos();
+        qos.abr_config = true;
+        qos.new_display("stale-test".to_owned());
+        qos.set_support_changing_quality("stale-test", true);
+        qos.ratio = 0.35;
+        qos.store_bitrate(2000);
+        qos.user_network_delay(1, 10);
+        // 超过 6 秒没有任何新鲜延迟回报时，即使屏幕持续变化也不允许盲目拉升码率
+        qos.advance_ms(8000);
+        qos.update_display_data("stale-test", 30);
+        assert!(
+            (qos.ratio() - 0.35).abs() < 1e-4,
+            "陈旧反馈期间绝不可拉升码率，实际 ratio={}",
+            qos.ratio()
+        );
+    }
+
+    #[test]
+    fn conditional_fast_recovery_beats_150kbps_cap_when_clean_and_never_triggers_in_congestion() {
+        let mut qos = stable_qos();
+        qos.abr_config = true;
+        qos.new_display("fast-rec".to_owned());
+        qos.set_support_changing_quality("fast-rec", true);
+        qos.user_image_quality(1, ImageQuality::Best.value());
+        qos.store_bitrate(9000);
+        // 触发真实拥塞降码率
+        for _ in 0..4 {
+            qos.advance_ms(3500);
+            qos.user_network_delay(1, 600);
+            qos.user_network_delay(1, 600);
+            qos.user_network_delay(1, 600);
+            qos.update_display_data("fast-rec", 30);
+        }
+        let low_ratio = qos.ratio();
+        assert!(low_ratio < BR_BEST * 0.7, "拥塞期应显著降码率");
+
+        // 持续轻微排队 (180ms) 下绝不触发快恢复
+        for _ in 0..3 {
+            qos.advance_ms(3500);
+            qos.user_network_delay(1, 190);
+            qos.update_display_data("fast-rec", 30);
+        }
+        assert!(
+            qos.ratio() <= low_ratio * 1.01,
+            "持续拥塞期间绝不能触发快速恢复"
+        );
+
+        // 单个清洁窗口后，若下一窗口出现 300ms 尖峰后接两次 10ms 低延迟，整窗污染标记与立即清零机制必须阻止快恢复解锁
+        qos.advance_ms(3500);
+        let cur_ratio = qos.ratio();
+        qos.store_bitrate((6000.0 * cur_ratio) as u32);
+        qos.user_network_delay(1, 12);
+        qos.user_network_delay(1, 10);
+        qos.update_display_data("fast-rec", 30);
+        assert_eq!(qos.clean_recovery_windows, 1);
+
+        qos.advance_ms(3500);
+        let cur_ratio = qos.ratio();
+        qos.store_bitrate((6000.0 * cur_ratio) as u32);
+        qos.user_network_delay(1, 300);
+        qos.user_network_delay(1, 10);
+        qos.user_network_delay(1, 10);
+        qos.update_display_data("fast-rec", 30);
+        assert_eq!(
+            qos.clean_recovery_windows, 0,
+            "窗口内曾出现尖峰时不得因后续两次 10ms 覆盖而累计清洁恢复窗口"
+        );
+
+        // 链路真正连续干净后，连续 2 个清洁非上升窗口应突破 150kbps/3s 上限平滑加速恢复
+        let before_clean = qos.ratio();
+        for _ in 0..3 {
+            qos.advance_ms(3500);
+            let cur_ratio = qos.ratio();
+            qos.store_bitrate((6000.0 * cur_ratio) as u32);
+            qos.user_network_delay(1, 12);
+            qos.user_network_delay(1, 10);
+            qos.update_display_data("fast-rec", 30);
+        }
+        assert!(
+            qos.ratio() > before_clean * 1.25,
+            "清洁恢复窗口应明显快于 150kbps/3s 爬坡 (before={}, after={})",
+            before_clean,
+            qos.ratio()
+        );
     }
 
     mod adaptation;

@@ -2,7 +2,7 @@
  * 文件功能：RustDesk 嵌入式 P2P 传输内核动态库（rustdesk_p2p.dll）稳定 C-ABI 头文件契约。
  *
  * 严格内存所有权、边界、线程安全与错误语义规范：
- * 1. 加载动态库后必须先校验 `rd_p2p_abi_version() == RD_P2P_ABI_VERSION`（当前为 1）。
+ * 1. 加载动态库后必须先校验 `rd_p2p_abi_version() == RD_P2P_ABI_VERSION`（当前为 2）。
  * 2. NUL 结尾字符串入参的扫描上限**包含末尾 NUL 终止符**：
  *    - `rd_p2p_start`: 最大 65536 字节（含 NUL）；
  *    - `peer_id` 参数: 最大 128 字节（含 NUL）。
@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define RD_P2P_ABI_VERSION 1u
+#define RD_P2P_ABI_VERSION 2u
 #define RD_P2P_MAX_CONFIG_JSON_CSTR_BYTES 65536u
 #define RD_P2P_MAX_CONFIG_JSON_PAYLOAD_BYTES 65536u
 #define RD_P2P_MAX_PEER_ID_CSTR_BYTES 128u
@@ -67,6 +67,24 @@ int rd_p2p_peer_state(const char* peer_id);
 
 /** 计算 peer_id 映射的只读确定性虚拟 IP 字符串（失败返回 NULL 并设线程错误，用毕调用 rd_p2p_free_string 释放一次）。 */
 const char* rd_p2p_virtual_ip_for_id(const char* peer_id);
+
+/** V2 零回环直连数据流打开接口（不暴露任何 127.0.0.1 端口）。成功返回 0 并写入 *out_stream_id，失败返回 -1。 */
+int rd_p2p_stream_open(const char* peer_id, uint32_t timeout_ms, uint64_t* out_stream_id);
+
+/** V2 零回环数据流读取：返回 0=成功（*out_read==0 表示 EOF），-2=超时，-1=错误。 */
+int rd_p2p_stream_read(uint64_t stream_id, uint8_t* buf, size_t buf_len, uint32_t timeout_ms, size_t* out_read);
+
+/** V2 零回环数据流写入：返回 0=成功并写入 *out_written，-2=超时，-1=错误。 */
+int rd_p2p_stream_write(uint64_t stream_id, const uint8_t* buf, size_t buf_len, uint32_t timeout_ms, size_t* out_written);
+
+/** V2 零回环数据流优雅半关闭写方向（发送 FIN）。 */
+int rd_p2p_stream_shutdown(uint64_t stream_id);
+
+/** V2 零回环数据流关闭并释放配额（幂等）。 */
+int rd_p2p_stream_close(uint64_t stream_id);
+
+/** 枚举当前主机可用物理网卡列表 JSON（用毕调用 rd_p2p_free_string 释放一次）。 */
+const char* rd_p2p_list_physical_nics_json(void);
 
 /** 获取当前引擎完整只读状态遥测 JSON（失败返回 NULL 并设线程错误，用毕调用 rd_p2p_free_string 释放一次）。 */
 const char* rd_p2p_get_status_json(void);

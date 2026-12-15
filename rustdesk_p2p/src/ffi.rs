@@ -25,10 +25,13 @@ const FFI_STOP_BUDGET: Duration = Duration::from_secs(5);
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 
-use crate::engine::{P2pConfig, P2pEngine, rustdesk_id_to_virtual_ip};
+use crate::{
+    engine::{P2pConfig, P2pEngine, rustdesk_id_to_virtual_ip},
+    physical_nic::list_physical_nics,
+};
 
-/// 当前 C-ABI 协议版本号（不兼容变更时递增）
-pub const P2P_ABI_VERSION: u32 = 1;
+/// 当前 C-ABI 协议版本号（v2 新增零回环直连数据流 API 与物理网卡枚举，不兼容变更时递增）
+pub const P2P_ABI_VERSION: u32 = 2;
 
 /// NUL 结尾配置 JSON 最大扫描字节数（含末尾 NUL 终止符）
 const MAX_CONFIG_JSON_CSTR_BYTES: usize = 64 * 1024;
@@ -348,6 +351,251 @@ pub unsafe extern "C" fn rd_p2p_virtual_ip_for_id(peer_id: *const c_char) -> *co
         }
         Err(_) => {
             set_last_error("rd_p2p_virtual_ip_for_id 内部发生 panic");
+            std::ptr::null()
+        }
+    }
+}
+
+/// V2 零回环数据流打开接口：直接建立数据平面 TCP 流并返回句柄 ID（不暴露任何 `127.0.0.1` 裸端口）。
+///
+/// # Safety
+/// - `peer_id` 必须指向有效的 NUL 结尾 UTF-8 字符串（扫描上限 128 字节含 NUL）；
+/// - `out_stream_id` 必须非空、按 `u64` 对齐且可写，调用期间无并发读写竞争。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rd_p2p_stream_open(
+    peer_id: *const c_char,
+    timeout_ms: u32,
+    out_stream_id: *mut u64,
+) -> c_int {
+    let result = catch_unwind(|| {
+        if out_stream_id.is_null() {
+            return Err("out_stream_id 为空指针".to_owned());
+        }
+        let pid = unsafe { read_c_str_bounded(peer_id, MAX_PEER_ID_CSTR_BYTES) }?;
+        let engine = current_engine()?;
+        let timeout = Duration::from_millis((timeout_ms.max(500)) as u64);
+        let id = engine
+            .open_client_stream(&pid, timeout)
+            .map_err(|e| format!("{e:#}"))?;
+        unsafe {
+            out_stream_id.write(id);
+        }
+        Ok::<(), String>(())
+    });
+
+    match result {
+        Ok(Ok(())) => {
+            clear_last_error();
+            0
+        }
+        Ok(Err(e)) => {
+            set_last_error(e);
+            -1
+        }
+        Err(_) => {
+            set_last_error("rd_p2p_stream_open 内部发生 panic");
+            -1
+        }
+    }
+}
+
+/// 从 V2 零回环数据流读取字节：返回 `0` 表示成功（`*out_read == 0` 表示 EOF），`-2` 表示等待超时，`-1` 表示出错。
+///
+/// # Safety
+/// - `buf` 必须非空且至少可写 `buf_len` 字节（当 `buf_len > 0` 时）；
+/// - `out_read` 必须非空、按 `usize` 对齐且可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rd_p2p_stream_read(
+    stream_id: u64,
+    buf: *mut u8,
+    buf_len: usize,
+    timeout_ms: u32,
+    out_read: *mut usize,
+) -> c_int {
+    let result = catch_unwind(|| {
+        if out_read.is_null() {
+            return Err("out_read 为空指针".to_owned());
+        }
+        if buf_len > 0 && buf.is_null() {
+            return Err("buf 为空指针".to_owned());
+        }
+        let engine = current_engine()?;
+        let timeout = Duration::from_millis((timeout_ms.max(10)) as u64);
+        match engine
+            .stream_read(stream_id, buf_len, timeout)
+            .map_err(|e| format!("{e:#}"))?
+        {
+            Some(bytes) => {
+                let n = bytes.len().min(buf_len);
+                if n > 0 {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, n);
+                    }
+                }
+                unsafe {
+                    out_read.write(n);
+                }
+                Ok::<c_int, String>(0)
+            }
+            None => {
+                unsafe {
+                    out_read.write(0);
+                }
+                Ok::<c_int, String>(-2)
+            }
+        }
+    });
+
+    match result {
+        Ok(Ok(rc)) => {
+            if rc == 0 {
+                clear_last_error();
+            }
+            rc
+        }
+        Ok(Err(e)) => {
+            set_last_error(e);
+            -1
+        }
+        Err(_) => {
+            set_last_error("rd_p2p_stream_read 内部发生 panic");
+            -1
+        }
+    }
+}
+
+/// 向 V2 零回环数据流写入字节：返回 `0` 表示成功并写入 `*out_written`，`-2` 表示写入超时，`-1` 表示出错。
+///
+/// # Safety
+/// - `buf` 必须非空且至少可读 `buf_len` 字节（当 `buf_len > 0` 时）；
+/// - `out_written` 必须非空、按 `usize` 对齐且可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rd_p2p_stream_write(
+    stream_id: u64,
+    buf: *const u8,
+    buf_len: usize,
+    timeout_ms: u32,
+    out_written: *mut usize,
+) -> c_int {
+    let result = catch_unwind(|| {
+        if out_written.is_null() {
+            return Err("out_written 为空指针".to_owned());
+        }
+        if buf_len > 0 && buf.is_null() {
+            return Err("buf 为空指针".to_owned());
+        }
+        let slice = if buf_len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(buf, buf_len) }
+        };
+        let engine = current_engine()?;
+        let timeout = Duration::from_millis((timeout_ms.max(10)) as u64);
+        match engine
+            .stream_write(stream_id, slice, timeout)
+            .map_err(|e| format!("{e:#}"))?
+        {
+            Some(n) => {
+                unsafe {
+                    out_written.write(n);
+                }
+                Ok::<c_int, String>(0)
+            }
+            None => {
+                unsafe {
+                    out_written.write(0);
+                }
+                Ok::<c_int, String>(-2)
+            }
+        }
+    });
+
+    match result {
+        Ok(Ok(rc)) => {
+            if rc == 0 {
+                clear_last_error();
+            }
+            rc
+        }
+        Ok(Err(e)) => {
+            set_last_error(e);
+            -1
+        }
+        Err(_) => {
+            set_last_error("rd_p2p_stream_write 内部发生 panic");
+            -1
+        }
+    }
+}
+
+/// 优雅关闭 V2 零回环数据流写方向（发送 TCP FIN）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rd_p2p_stream_shutdown(stream_id: u64) -> c_int {
+    let result = catch_unwind(|| {
+        let engine = current_engine()?;
+        engine
+            .stream_shutdown(stream_id)
+            .map_err(|e| format!("{e:#}"))
+    });
+    match result {
+        Ok(Ok(())) => {
+            clear_last_error();
+            0
+        }
+        Ok(Err(e)) => {
+            set_last_error(e);
+            -1
+        }
+        Err(_) => {
+            set_last_error("rd_p2p_stream_shutdown 内部发生 panic");
+            -1
+        }
+    }
+}
+
+/// 销毁并释放 V2 零回环数据流句柄及其并发配额（幂等操作）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rd_p2p_stream_close(stream_id: u64) -> c_int {
+    let result = catch_unwind(|| {
+        if let Ok(engine) = current_engine() {
+            engine.stream_close(stream_id);
+        }
+        Ok::<(), String>(())
+    });
+    match result {
+        Ok(Ok(())) => {
+            clear_last_error();
+            0
+        }
+        Ok(Err(e)) => {
+            set_last_error(e);
+            -1
+        }
+        Err(_) => {
+            set_last_error("rd_p2p_stream_close 内部发生 panic");
+            -1
+        }
+    }
+}
+
+/// 枚举当前主机可用的物理出口网卡列表（JSON 数组，只读堆字符串，用毕调用 `rd_p2p_free_string` 释放一次）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rd_p2p_list_physical_nics_json() -> *const c_char {
+    let result = catch_unwind(|| {
+        let nics = list_physical_nics();
+        serde_json::to_string(&nics).map_err(|e| format!("序列化物理网卡列表失败: {e}"))
+    });
+    match result {
+        Ok(Ok(json)) => {
+            clear_last_error();
+            into_readonly_c_string_ptr(json)
+        }
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null()
+        }
+        Err(_) => {
+            set_last_error("rd_p2p_list_physical_nics_json 内部发生 panic");
             std::ptr::null()
         }
     }

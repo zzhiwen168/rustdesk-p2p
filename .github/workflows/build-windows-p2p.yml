@@ -40,9 +40,25 @@ jobs:
         run: |
           set -euo pipefail
           git --version
+          if [[ "${GITHUB_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
+            OBJ_FMT="sha256"
+          elif [[ "${GITHUB_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            OBJ_FMT="sha1"
+          else
+            echo "无效的 GITHUB_SHA: ${GITHUB_SHA}" >&2
+            exit 1
+          fi
           AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git init --object-format="${OBJ_FMT}"
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
-            clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://github.com/${GITHUB_REPOSITORY}.git" .
+            fetch --no-tags --depth 1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+          ACTUAL_SHA=$(git rev-parse HEAD)
+          if [ "${ACTUAL_SHA}" != "${GITHUB_SHA}" ]; then
+            echo "检出提交与 GITHUB_SHA 不一致: expected=${GITHUB_SHA}, actual=${ACTUAL_SHA}" >&2
+            exit 1
+          fi
           git rev-parse --show-object-format
           git log -n 1 --oneline
 
@@ -108,10 +124,27 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           git --version
+          if ($env:GITHUB_SHA -match '^[0-9a-f]{64}$') {
+            $objFmt = "sha256"
+          } elseif ($env:GITHUB_SHA -match '^[0-9a-f]{40}$') {
+            $objFmt = "sha1"
+          } else {
+            throw "无效的 GITHUB_SHA: $env:GITHUB_SHA"
+          }
           $authB64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:GH_TOKEN"))
+          git init --object-format="$objFmt"
+          if ($LASTEXITCODE -ne 0) { throw "git init 失败 (exit=$LASTEXITCODE)" }
+          git remote add origin "https://github.com/$env:GITHUB_REPOSITORY.git"
+          if ($LASTEXITCODE -ne 0) { throw "git remote add 失败 (exit=$LASTEXITCODE)" }
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $authB64" `
-            clone --depth 1 --branch "$env:GITHUB_REF_NAME" "https://github.com/$env:GITHUB_REPOSITORY.git" .
-          if ($LASTEXITCODE -ne 0) { throw "git clone 失败 (exit=$LASTEXITCODE)" }
+            fetch --no-tags --depth 1 origin "$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { throw "git fetch $env:GITHUB_SHA 失败 (exit=$LASTEXITCODE)" }
+          git checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "git checkout FETCH_HEAD 失败 (exit=$LASTEXITCODE)" }
+          $actualSha = (git rev-parse HEAD).Trim()
+          if ($actualSha -ne $env:GITHUB_SHA) {
+            throw "检出提交与 GITHUB_SHA 不一致: expected=$env:GITHUB_SHA, actual=$actualSha"
+          }
           git rev-parse --show-object-format
           git log -n 1 --oneline
 
@@ -132,12 +165,38 @@ jobs:
       - name: Build and verify embedded rustdesk_p2p.dll (strictly required & locked)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           if (-not (Test-Path "rustdesk_p2p/Cargo.toml")) {
             throw "缺少自包含的 rustdesk_p2p/Cargo.toml，终止构建"
           }
           if (-not (Test-Path "rustdesk_p2p/Cargo.lock")) {
             throw "缺少锁定的 rustdesk_p2p/Cargo.lock，禁止非锁定漂移构建"
           }
+          if (-not (Test-Path "rustdesk_p2p/patches/easytier.rev") -or -not (Test-Path "rustdesk_p2p/patches/easytier-dataplane-window.patch")) {
+            throw "缺少 EasyTier 上游基线版本锁或窗口优化审计补丁，终止构建"
+          }
+          $etRev = (Get-Content "rustdesk_p2p/patches/easytier.rev" -Raw).Trim()
+          if ($etRev -notmatch '^[0-9a-f]{40}$') {
+            throw "无效的 easytier.rev 提交哈希: $etRev"
+          }
+          Write-Host "正在检出锁定上游 EasyTier 提交 $etRev 并应用数据面窗口审计补丁..."
+          $etDir = ".easytier-upstream"
+          if (Test-Path $etDir) { Remove-Item -Recurse -Force $etDir }
+          git init $etDir
+          git -C $etDir remote add origin https://github.com/EasyTier/EasyTier.git
+          git -C $etDir fetch --depth 1 origin $etRev
+          if ($LASTEXITCODE -ne 0) { throw "拉取锁定 EasyTier 提交 $etRev 失败" }
+          git -C $etDir checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "检出 EasyTier 提交 $etRev 失败" }
+          $actualRev = (git -C $etDir rev-parse HEAD).Trim()
+          if ($actualRev -ne $etRev) { throw "EasyTier 实际检出提交 ($actualRev) 与锁定提交 ($etRev) 不符！" }
+          $patchAbs = (Resolve-Path "rustdesk_p2p/patches/easytier-dataplane-window.patch").Path
+          git -C $etDir apply --check $patchAbs
+          if ($LASTEXITCODE -ne 0) { throw "审计补丁预检失败，终止构建" }
+          git -C $etDir apply $patchAbs
+          if ($LASTEXITCODE -ne 0) { throw "应用 EasyTier 数据面窗口审计补丁失败" }
+          git -C $etDir diff --stat
+
           rustup toolchain install "${{ env.P2P_RUST_VERSION }}-x86_64-pc-windows-msvc" --profile minimal
           Push-Location rustdesk_p2p
           $treeOut = cargo "+${{ env.P2P_RUST_VERSION }}-x86_64-pc-windows-msvc" tree --locked --target x86_64-pc-windows-msvc -e features -i easytier --quiet

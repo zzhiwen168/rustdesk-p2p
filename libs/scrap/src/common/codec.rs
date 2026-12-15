@@ -1,7 +1,10 @@
 use std::{
     collections::HashMap,
     ops::{Deref, DerefMut},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Mutex,
+    },
     time::Instant,
 };
 
@@ -402,9 +405,10 @@ impl Encoder {
 
     pub fn use_i444(config: &EncoderCfg) -> bool {
         let decodings = PEER_DECODINGS.lock().unwrap().clone();
-        let prefer_i444 = decodings
+        let explicit_i444 = decodings
             .iter()
             .all(|d| d.1.prefer_chroma == Chroma::I444.into());
+        let prefer_i444 = explicit_i444 || p2p_crisp_text_enabled();
         let i444_useable = match config {
             EncoderCfg::VPX(vpx) => match vpx.codec {
                 VpxVideoCodecId::VP8 => false,
@@ -416,7 +420,8 @@ impl Encoder {
             #[cfg(feature = "vram")]
             EncoderCfg::VRAM(_) => false,
         };
-        prefer_i444 && i444_useable && !decodings.is_empty()
+        // 统一受软编耗时熔断门控保护（仅清晰文字自动启用或软编超预算时熔断回落 I420，防止弱 CPU 卡顿振荡）
+        prefer_i444 && i444_useable && !decodings.is_empty() && sw_i444_within_budget()
     }
 }
 
@@ -894,6 +899,78 @@ pub const BR_BEST: f32 = 1.5;
 pub const BR_BALANCED: f32 = 0.67;
 pub const BR_SPEED: f32 = 0.5;
 
+/// V2 可选画质增强档位键名
+pub const OPTION_P2P_VIDEO_QUALITY_PRESET: &str = "p2p-video-quality-preset";
+
+static TARGET_ENCODE_FPS: AtomicU32 = AtomicU32::new(30);
+static SW_I444_WITHIN_BUDGET: AtomicBool = AtomicBool::new(true);
+
+/// 是否启用「P2P 高清增强档」（默认关闭，由用户显式开启）
+pub fn p2p_high_quality_enabled() -> bool {
+    Config::get_option(OPTION_P2P_VIDEO_QUALITY_PRESET)
+        .trim()
+        .eq_ignore_ascii_case("high_quality_p2p")
+}
+
+/// 是否启用「清晰文字档」（加强静止刷新并按端到端能力+编码耗时门控软编 I444）
+pub fn p2p_crisp_text_enabled() -> bool {
+    Config::get_option(OPTION_P2P_VIDEO_QUALITY_PRESET)
+        .trim()
+        .eq_ignore_ascii_case("crisp_text")
+}
+
+/// 由视频服务同步当前 QoS 目标帧率（限制在 15..=120）供硬件编码器校准 RC 码率
+pub fn set_target_encode_fps(fps: u32) {
+    TARGET_ENCODE_FPS.store(fps.clamp(15, 120), Ordering::Release);
+}
+
+pub fn target_encode_fps() -> u32 {
+    TARGET_ENCODE_FPS.load(Ordering::Acquire).clamp(15, 120)
+}
+
+/// 由视频服务汇报软件编码帧耗时是否在预算内（>35ms 时熔断回落 I420）
+pub fn set_sw_i444_within_budget(ok: bool) {
+    SW_I444_WITHIN_BUDGET.store(ok, Ordering::Release);
+}
+
+pub fn sw_i444_within_budget() -> bool {
+    SW_I444_WITHIN_BUDGET.load(Ordering::Acquire)
+}
+
+/// P2P 高清增强档乘数后硬顶码率上限（kbps）：1080p 8Mbps / 2K 12Mbps / 4K 20Mbps
+pub fn p2p_hd_bitrate_cap_kbps(width: u32, height: u32) -> u32 {
+    let pixels = (width as u64).saturating_mul(height as u64);
+    if pixels <= 2_250_000 {
+        8_000
+    } else if pixels <= 4_100_000 {
+        12_000
+    } else {
+        20_000
+    }
+}
+
+/// 60 FPS 硬件编码器码率校准公式（按真实 `configured_fps` 精确折算）：
+/// - `desired = min(cap, base_30fps * clamp(target_fps / 30, 1.0, 2.0))`
+/// - 若编码器构造时配置的帧率 `configured_fps` 低于当前实际运行的 `target_fps`（例如配置 30/45 FPS 但实际跑 60 FPS），
+///   帧预算型硬编每帧消耗 `nominal / configured_fps`，因此须按 `overrun = target_fps / configured_fps` 精确折算，
+///   既避免 60 FPS 码率缩水糊屏，也杜绝实际码率翻倍冲垮链路。
+pub fn calibrate_bitrate_for_fps(
+    base_30fps_kbps: u32,
+    target_fps: u32,
+    configured_fps: u32,
+    cap_kbps: Option<u32>,
+) -> u32 {
+    let eff_target = target_fps.max(30);
+    let eff_cfg = configured_fps.max(30);
+    let fps_scale = (eff_target as f32 / 30.0).clamp(1.0, 2.0);
+    let mut desired = (base_30fps_kbps as f32 * fps_scale).round() as u32;
+    if let Some(cap) = cap_kbps {
+        desired = desired.min(cap);
+    }
+    let overrun = (eff_target as f32 / eff_cfg as f32).max(1.0);
+    ((desired as f32) / overrun).round().max(200.0) as u32
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Quality {
     Best,
@@ -1154,4 +1231,28 @@ pub fn test_av1() {
             );
         });
     });
+}
+
+#[cfg(test)]
+mod p2p_quality_tests {
+    use super::*;
+
+    #[test]
+    fn p2p_hd_bitrate_caps_match_resolution_tiers() {
+        assert_eq!(p2p_hd_bitrate_cap_kbps(1920, 1080), 8_000);
+        assert_eq!(p2p_hd_bitrate_cap_kbps(2560, 1440), 12_000);
+        assert_eq!(p2p_hd_bitrate_cap_kbps(3840, 2160), 20_000);
+    }
+
+    #[test]
+    fn calibrate_bitrate_for_fps_respects_configured_fps_and_cap() {
+        // 配置与实际均为 60 FPS：按 2x 放大，受 8000 kbps 硬顶护栏约束
+        assert_eq!(calibrate_bitrate_for_fps(5_000, 60, 60, Some(8_000)), 8_000);
+        assert_eq!(calibrate_bitrate_for_fps(3_000, 60, 60, Some(8_000)), 6_000);
+        // 配置 30 FPS 但实际跑 60 FPS：按 60/30 = 2.0 折算防止输出翻倍
+        assert_eq!(calibrate_bitrate_for_fps(5_000, 60, 30, Some(8_000)), 4_000);
+        // 配置 45 FPS 但实际跑 60 FPS：精确按 60/45 = 4/3 折算（8000 / (4/3) = 6000）
+        assert_eq!(calibrate_bitrate_for_fps(5_000, 60, 45, Some(8_000)), 6_000);
+        assert_eq!(calibrate_bitrate_for_fps(3_000, 30, 30, Some(8_000)), 3_000);
+    }
 }

@@ -1,25 +1,25 @@
-//! 文件功能：RustDesk 客户端/受控端与嵌入式 EasyTier P2P 内核（rustdesk_p2p.dll）的安全动态桥接层。
+//! 文件功能：RustDesk 客户端/受控端与嵌入式 EasyTier P2P 内核（rustdesk_p2p.dll，ABI v2）的
+//! 安全动态桥接层、单引擎生命周期治理、5 秒有界显式断链重连热重载以及零回环流封装。
 //!
 //! 安全与并发契约：
 //! 1. 受保护目录与 ACL 信任边界（Windows）：
 //!    - 通过 `SHGetKnownFolderPath(FOLDERID_ProgramFiles / FOLDERID_ProgramFilesX86)` 获取系统可信安装根，
-//!      规范化后按 `Path::components()` 逐组件严格比对，绝不信任环境变量或裸字符串前缀。
-//!    - 逐级拦截 `FILE_ATTRIBUTE_REPARSE_POINT`（符号链接/目录联接）与高风险临时/下载目录。
-//!    - 通过 `GetNamedSecurityInfoW` 校验程序目录、`rustdesk_p2p.dll` 及同目录全部 `.dll` 依赖文件的
-//!      所有者（必须为 SYSTEM / Administrators / TrustedInstaller）与 DACL（严禁任何非管理员/非 SYSTEM
-//!      主体具备写或改权权限）。
-//!    - 首次加载按**当前进程权限（提权/SYSTEM 检测）或 Host 角色**自动选择受保护策略；`P2pDll` 记录
-//!      `trusted_for_host`，若首次按非特权 GUI 策略从非受保护目录加载，后续严禁升级复用为 Host 角色。
-//! 2. ABI v1 只读字符串契约：强制校验 `rd_p2p_abi_version() == 1`，使用显式载荷长度入口 `rd_p2p_start_with_len`，
-//!    所有返回的 `*const c_char` 严格按只读语义读取并释放一次。
-//! 3. 明确的配置读取诊断：严格区分配置文件未设置（`NotFound`）、权限被拒绝（`PermissionDenied` 明确 error 告警）
-//!    与格式无效（`warn`），不静默吞掉 ACL 配置错误。
-//! 4. 单一生命周期临界区：`ensure_started_locked`、`start_host_bridge` 与 `stop`（含读取 `DLL_INSTANCE`）
-//!    全部在 `LIFECYCLE_LOCK` 临界区内完成，确保角色确认、绑定与停机清理原子一致。
+//!      逐级拦截 `FILE_ATTRIBUTE_REPARSE_POINT` 与高风险临时/下载目录，校验从可信根到目标目录、
+//!      `rustdesk_p2p.dll` 及同目录全部 `.dll` 依赖文件的 Owner 与 DACL（严禁非管理员可写）。
+//! 2. 单一服务引擎原则：
+//!    - Windows 安装版下，仅 `RustDesk --service`（LocalSystem）持有唯一的 `P2pEngine` 实例；
+//!      普通桌面 GUI 进程严格通过双向认证 Named Pipe（`crate::p2p_ipc`）查询脱敏状态与零回环拨号，
+//!      当系统服务停止或不可达时明确告警并拒绝在 GUI 中静默自启接管。
+//!    - 便携版（未安装）下，当前进程直接持有进程内唯一引擎，并通过进程内 `P2pDirectStream` 实现零回环拨号。
+//! 3. ABI v2 只读字符串与零回环流契约：
+//!    - 强制校验 `rd_p2p_abi_version() == 2`，使用 `rd_p2p_start_with_len` 与 `rd_p2p_stream_*` 零回环 API。
+//! 4. 显式断链再重连 5 秒有界热重载：
+//!    - 配置变更时持有 `LIFECYCLE_LOCK`，先以 5 秒上限执行 `rd_p2p_stop()` 原子关闭全部旧流并等待运行时退出；
+//!      若超时或失败则明确拒绝拉起新代引擎，保留错误诊断供 UI 告警。
 
 use std::{
     ffi::{CStr, CString},
-    fs, io,
+    fs,
     os::raw::{c_char, c_int},
     path::{Component, Path, PathBuf},
     sync::{
@@ -33,12 +33,17 @@ use hbb_common::{
     config::Config,
     libloading::{Library, Symbol},
     log, serde_json,
+    tokio::sync::Notify,
 };
 
-const EXPECTED_ABI_VERSION: u32 = 1;
+use crate::p2p_config::{
+    self, P2pProfilesStore, ResolvedRuntimeP2pConfig, RoutingSecurityMode,
+};
+
+const EXPECTED_ABI_VERSION: u32 = 2;
 
 const ROLE_NONE: u8 = 0;
-const ROLE_CLIENT_GUI: u8 = 1;
+const ROLE_PORTABLE_UNIFIED: u8 = 1;
 const ROLE_HOST_SERVICE: u8 = 2;
 
 type FnAbiVersion = unsafe extern "C" fn() -> u32;
@@ -50,28 +55,46 @@ type FnPeerState = unsafe extern "C" fn(*const c_char) -> c_int;
 type FnGetStatusJson = unsafe extern "C" fn() -> *const c_char;
 type FnGetLastError = unsafe extern "C" fn() -> *const c_char;
 type FnFreeString = unsafe extern "C" fn(*const c_char);
+type FnStreamOpen = unsafe extern "C" fn(*const c_char, *mut u64) -> c_int;
+type FnStreamRead = unsafe extern "C" fn(u64, *mut u8, usize, u32) -> isize;
+type FnStreamWrite = unsafe extern "C" fn(u64, *const u8, usize, u32) -> isize;
+type FnStreamShutdown = unsafe extern "C" fn(u64) -> c_int;
+type FnStreamClose = unsafe extern "C" fn(u64) -> c_int;
+type FnListPhysicalNicsJson = unsafe extern "C" fn() -> *const c_char;
 
 struct P2pDll {
     _lib: Library,
-    /// 记录本次已加载 DLL 是否满足受管理员保护目录/所有者/DACL 策略（供 Host 角色升级核验）
+    /// 记录本次已加载 DLL 是否满足受管理员保护目录/所有者/DACL 策略（供 Host 角色核验）
     trusted_for_host: bool,
     start_with_len: FnStartWithLen,
     stop: FnStop,
     start_host_bridge: FnStartHostBridge,
+    #[allow(dead_code)]
     open_client_tunnel: FnOpenClientTunnel,
     peer_state: FnPeerState,
     get_status_json: FnGetStatusJson,
     get_last_error: FnGetLastError,
     free_string: FnFreeString,
+    stream_open: FnStreamOpen,
+    stream_read: FnStreamRead,
+    stream_write: FnStreamWrite,
+    stream_shutdown: FnStreamShutdown,
+    stream_close: FnStreamClose,
+    list_physical_nics_json: FnListPhysicalNicsJson,
 }
 
 static DLL_INSTANCE: OnceLock<Option<P2pDll>> = OnceLock::new();
 static ENGINE_ROLE: AtomicU8 = AtomicU8::new(ROLE_NONE);
 static HOST_BRIDGE_PORT: AtomicU16 = AtomicU16::new(0);
+static REGISTERED_HOST_BRIDGE_PORT: AtomicU16 = AtomicU16::new(0);
 static LIFECYCLE_LOCK: OnceLock<TimedLifecycleLock> = OnceLock::new();
 static START_INSTANT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static ACTIVE_FINGERPRINT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static ACTIVE_ROUTING_MODE: OnceLock<Mutex<RoutingSecurityMode>> = OnceLock::new();
+static LAST_RELOAD_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static CONFIG_RELOAD_NOTIFY: OnceLock<Notify> = OnceLock::new();
 
-/// 支持有界超时获取的生命周期互斥锁，确保 `p2p_bridge::stop()` 的外层锁等待同样受 5 秒预算约束
+/// 支持有界超时获取的生命周期互斥锁，确保 `stop()` 与热重载的外层锁等待同样受 5 秒预算约束
 struct TimedLifecycleLock {
     held: Mutex<bool>,
     cv: Condvar,
@@ -93,15 +116,6 @@ impl TimedLifecycleLock {
             held: Mutex::new(false),
             cv: Condvar::new(),
         }
-    }
-
-    fn lock(&self) -> TimedLifecycleGuard<'_> {
-        let mut g = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        while *g {
-            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
-        }
-        *g = true;
-        TimedLifecycleGuard(self)
     }
 
     fn try_lock_until(&self, deadline: Instant) -> Option<TimedLifecycleGuard<'_>> {
@@ -149,17 +163,16 @@ mod win_security {
     const TRUSTED_INSTALLER_SID: &str =
         "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
-    /// 任何文件写入、追加、删除或改权访问掩码位
-    const WRITE_OR_MODIFY_MASK: u32 = 0x0002 // FILE_WRITE_DATA / FILE_ADD_FILE
-        | 0x0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
-        | 0x0010 // FILE_WRITE_EA
-        | 0x0040 // FILE_DELETE_CHILD
-        | 0x0100 // FILE_WRITE_ATTRIBUTES
-        | 0x0001_0000 // DELETE
-        | 0x0004_0000 // WRITE_DAC
-        | 0x0008_0000 // WRITE_OWNER
-        | 0x4000_0000 // GENERIC_WRITE
-        | 0x1000_0000; // GENERIC_ALL
+    const WRITE_OR_MODIFY_MASK: u32 = 0x0002
+        | 0x0004
+        | 0x0010
+        | 0x0040
+        | 0x0100
+        | 0x0001_0000
+        | 0x0004_0000
+        | 0x0008_0000
+        | 0x4000_0000
+        | 0x1000_0000;
 
     #[repr(C)]
     struct Guid {
@@ -291,7 +304,6 @@ mod win_security {
 
     fn to_wide_nul(path: &Path) -> Vec<u16> {
         let s = path.as_os_str();
-        // 去掉 canonicalize 产生的 \\?\ 扩展前缀以兼容 GetNamedSecurityInfoW 的常规路径处理
         let stripped = s
             .to_str()
             .and_then(|v| v.strip_prefix(r"\\?\"))
@@ -305,7 +317,6 @@ mod win_security {
         let mut token: *mut c_void = std::ptr::null_mut();
         let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
         if ok == 0 || token.is_null() {
-            // 无法核验令牌时按保守策略视为提权进程，强制执行受保护检查
             return true;
         }
 
@@ -324,7 +335,6 @@ mod win_security {
             )
         };
         if got_elev == 0 {
-            // 令牌提权状态查询失败时保守按提权进程处理，强制进入受保护目录/ACL 校验
             unsafe {
                 CloseHandle(token);
             }
@@ -335,7 +345,6 @@ mod win_security {
         }
 
         if !elevated {
-            // 使用按 usize 对齐的缓冲区，严格满足 SidAndAttributes 结构体指针自然对齐要求
             let mut aligned_buf = [0usize; 64];
             let mut need: u32 = 0;
             let got_user = unsafe {
@@ -384,7 +393,6 @@ mod win_security {
         s.map(PathBuf::from)
     }
 
-    /// 规范化比较路径组件：要求 `child` 严格位于 `root` 下级子目录内（不允许等于 `root` 本身，且杜绝字符串前缀伪造）
     fn is_strict_subpath_by_components(child: &Path, root: &Path) -> bool {
         let norm_component = |c: Component<'_>| -> String {
             c.as_os_str().to_string_lossy().to_ascii_lowercase()
@@ -397,7 +405,6 @@ mod win_security {
         child_comps[..root_comps.len()] == root_comps[..]
     }
 
-    /// 查找并返回包含 `canonical_dir` 的受信任 Program Files 根目录（用于校验从可信根到目标的全部中间祖先目录）
     pub fn find_trusted_program_files_root(canonical_dir: &Path) -> Option<PathBuf> {
         for fid in [&FOLDERID_PROGRAM_FILES, &FOLDERID_PROGRAM_FILES_X86] {
             if let Some(root) = known_folder_path(fid) {
@@ -409,10 +416,6 @@ mod win_security {
             }
         }
         None
-    }
-
-    pub fn is_under_trusted_program_files(canonical_dir: &Path) -> bool {
-        find_trusted_program_files_root(canonical_dir).is_some()
     }
 
     fn is_trusted_admin_sid(sid: *mut c_void) -> bool {
@@ -437,9 +440,6 @@ mod win_security {
         false
     }
 
-    /// 校验指定文件或目录的 Windows 所有者与 DACL：
-    /// 1. Owner 必须为 SYSTEM / Administrators / TrustedInstaller；
-    /// 2. 必须存在非空 DACL，且任何生效中的 ACCESS_ALLOWED ACE 若含写/删/改权位，主体必须为受信任管理员主体。
     pub fn verify_admin_only_writable(path: &Path) -> Result<(), String> {
         let wide = to_wide_nul(path);
         let mut owner_sid: *mut c_void = std::ptr::null_mut();
@@ -498,8 +498,6 @@ mod win_security {
                     return Err(format!("读取 {:?} 第 {} 条 ACE 失败", path, i));
                 }
                 let header = unsafe { &*(ace_ptr as *const AceHeader) };
-                // 严格按 ACE 类型白名单解释：仅允许标准允许/拒绝 ACE；
-                // 对条件允许（callback）、对象允许或未知 ACE 类型保守拒绝加载，杜绝绕过检查。
                 match header.ace_type {
                     ACCESS_ALLOWED_ACE_TYPE => {
                         if (header.ace_flags & INHERIT_ONLY_ACE) == 0 {
@@ -535,7 +533,6 @@ mod win_security {
     }
 }
 
-/// Windows 下检查路径及祖先组件是否包含重解析点/符号链接/目录联接（防路径重定向劫持）
 #[cfg(target_os = "windows")]
 fn has_reparse_point_in_chain(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -576,9 +573,11 @@ fn is_high_risk_temp_or_download_dir(_dir: &Path) -> bool {
     false
 }
 
-/// 校验从受信任 Known Folder 根到当前程序目录的全部祖先目录，以及目标 DLL 与同目录所有 DLL 依赖
 #[cfg(target_os = "windows")]
-fn check_admin_protected_install(canonical_dir: &Path, target_dll: Option<&Path>) -> Result<(), String> {
+fn check_admin_protected_install(
+    canonical_dir: &Path,
+    target_dll: Option<&Path>,
+) -> Result<(), String> {
     let Some(trusted_root) = win_security::find_trusted_program_files_root(canonical_dir) else {
         return Err(format!(
             "程序目录 {:?} 不在 Windows Known Folder Program Files 受信任子目录内",
@@ -586,7 +585,6 @@ fn check_admin_protected_install(canonical_dir: &Path, target_dll: Option<&Path>
         ));
     };
 
-    // 逐级核验从受信任根目录到目标程序目录的每一级祖先目录权限，杜绝中间目录被低权限替换
     let mut cur = canonical_dir.to_path_buf();
     loop {
         if has_reparse_point_in_chain(&cur) {
@@ -609,12 +607,11 @@ fn check_admin_protected_install(canonical_dir: &Path, target_dll: Option<&Path>
         win_security::verify_admin_only_writable(dll_path)?;
     }
 
-    // 同步核查同目录下所有直接 DLL 依赖文件，任何目录枚举错误均直接拒绝加载（绝不 flatten 吞错）
     let entries = fs::read_dir(canonical_dir)
         .map_err(|e| format!("枚举程序目录 {:?} 失败: {e}", canonical_dir))?;
     for entry_res in entries {
-        let entry =
-            entry_res.map_err(|e| format!("读取程序目录 {:?} 条目失败，拒绝加载: {e}", canonical_dir))?;
+        let entry = entry_res
+            .map_err(|e| format!("读取程序目录 {:?} 条目失败，拒绝加载: {e}", canonical_dir))?;
         let p = entry.path();
         if p.extension()
             .and_then(|e| e.to_str())
@@ -638,7 +635,6 @@ fn check_admin_protected_install(
     Ok(())
 }
 
-/// 按当前进程权限计算是否必须执行管理员受保护加载策略
 fn effective_require_admin_protected(require_admin_for_role: bool) -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -650,7 +646,6 @@ fn effective_require_admin_protected(require_admin_for_role: bool) -> bool {
     }
 }
 
-/// 获取当前可执行文件同目录下子路径的受信任绝对路径，并返回该目录是否满足特权保护边界
 fn trusted_exe_subpath(rel_parts: &[&str], require_admin_protected: bool) -> Option<(PathBuf, bool)> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
@@ -724,9 +719,7 @@ unsafe fn load_trusted_library(path: &PathBuf) -> Result<Library, hbb_common::li
     }
 }
 
-/// 加载嵌入式 P2P 内核动态库：
-/// - 首次加载根据进程实际权限与请求角色执行目录/重解析点/KnownFolder/所有者/DACL 安全校验；
-/// - 若已加载实例不符合特权 Host 策略（`!dll.trusted_for_host`），调用方请求 Host 或提权上下文时直接拒绝复用。
+/// 加载嵌入式 P2P 内核动态库（严格要求 ABI v2）
 fn load_dll(require_admin_for_role: bool) -> Option<&'static P2pDll> {
     let need_admin = effective_require_admin_protected(require_admin_for_role);
     let loaded_opt = DLL_INSTANCE
@@ -782,6 +775,18 @@ fn load_dll(require_admin_for_role: bool) -> Option<&'static P2pDll> {
                             lib.get(b"rd_p2p_get_last_error\0").ok()?;
                         let free_string: Symbol<FnFreeString> =
                             lib.get(b"rd_p2p_free_string\0").ok()?;
+                        let stream_open: Symbol<FnStreamOpen> =
+                            lib.get(b"rd_p2p_stream_open\0").ok()?;
+                        let stream_read: Symbol<FnStreamRead> =
+                            lib.get(b"rd_p2p_stream_read\0").ok()?;
+                        let stream_write: Symbol<FnStreamWrite> =
+                            lib.get(b"rd_p2p_stream_write\0").ok()?;
+                        let stream_shutdown: Symbol<FnStreamShutdown> =
+                            lib.get(b"rd_p2p_stream_shutdown\0").ok()?;
+                        let stream_close: Symbol<FnStreamClose> =
+                            lib.get(b"rd_p2p_stream_close\0").ok()?;
+                        let list_physical_nics_json: Symbol<FnListPhysicalNicsJson> =
+                            lib.get(b"rd_p2p_list_physical_nics_json\0").ok()?;
 
                         P2pDll {
                             trusted_for_host,
@@ -793,6 +798,12 @@ fn load_dll(require_admin_for_role: bool) -> Option<&'static P2pDll> {
                             get_status_json: *get_status_json,
                             get_last_error: *get_last_error,
                             free_string: *free_string,
+                            stream_open: *stream_open,
+                            stream_read: *stream_read,
+                            stream_write: *stream_write,
+                            stream_shutdown: *stream_shutdown,
+                            stream_close: *stream_close,
+                            list_physical_nics_json: *list_physical_nics_json,
                             _lib: lib,
                         }
                     };
@@ -835,43 +846,45 @@ fn take_last_error(dll: &P2pDll) -> String {
     }
 }
 
-/// 配置文件读取诊断结果：严格区分未配置、ACL 权限拒绝与格式损坏
-enum LocalConfigLoad {
-    Loaded(serde_json::Value),
-    NotConfigured,
-    AccessDenied(PathBuf),
-    InvalidFormat(PathBuf, String),
-}
-
-fn read_local_p2p_file_config(require_admin_for_role: bool) -> LocalConfigLoad {
-    let need_admin = effective_require_admin_protected(require_admin_for_role);
-    let candidates = [
-        trusted_exe_subpath(&["config", "p2p_config.json"], need_admin).map(|(p, _)| p),
-        trusted_exe_subpath(&["p2p_config.json"], need_admin).map(|(p, _)| p),
-    ];
-    for candidate in candidates.into_iter().flatten() {
-        match fs::read_to_string(&candidate) {
-            Ok(raw) => {
-                let trimmed = raw.trim_start_matches('\u{feff}');
-                match serde_json::from_str::<serde_json::Value>(trimmed) {
-                    Ok(val) => return LocalConfigLoad::Loaded(val),
-                    Err(e) => return LocalConfigLoad::InvalidFormat(candidate, e.to_string()),
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                return LocalConfigLoad::AccessDenied(candidate);
-            }
-            Err(e) => {
-                return LocalConfigLoad::InvalidFormat(candidate, e.to_string());
-            }
-        }
+fn set_last_reload_error(err: Option<String>) {
+    let slot = LAST_RELOAD_ERROR.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = slot.lock() {
+        *g = err;
     }
-    LocalConfigLoad::NotConfigured
 }
 
-/// 解析 `disable-embedded-p2p` 配置值：仅当显式设为 `Y` / `true` / `1` 时禁用，
-/// 留空或设为 `N` / `false` / `0` 均默认启用（避免上游 `option2bool` 对未知键默认返回 true 的反转陷阱）。
+pub fn last_reload_error() -> Option<String> {
+    LAST_RELOAD_ERROR
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone())
+}
+
+fn set_active_routing_mode(mode: RoutingSecurityMode) {
+    let slot = ACTIVE_ROUTING_MODE.get_or_init(|| Mutex::new(RoutingSecurityMode::SmartHybrid));
+    if let Ok(mut g) = slot.lock() {
+        *g = mode;
+    }
+}
+
+pub fn active_routing_mode_local() -> RoutingSecurityMode {
+    ACTIVE_ROUTING_MODE
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map(|g| *g)
+        .unwrap_or(RoutingSecurityMode::SmartHybrid)
+}
+
+/// 通知服务端热重载循环立刻醒来检查配置变更
+pub fn notify_config_changed() {
+    CONFIG_RELOAD_NOTIFY.get_or_init(Notify::new).notify_waiters();
+}
+
+/// 供 `rendezvous_mediator::p2p_local_server` 等待热重载唤醒事件
+pub fn config_reload_notify() -> &'static Notify {
+    CONFIG_RELOAD_NOTIFY.get_or_init(Notify::new)
+}
+
 fn is_disable_option_active(raw: &str) -> bool {
     let trimmed = raw.trim();
     trimmed.eq_ignore_ascii_case("Y") || trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
@@ -881,7 +894,7 @@ pub fn is_enabled() -> bool {
     !is_disable_option_active(&Config::get_option("disable-embedded-p2p"))
 }
 
-/// 检测当前程序目录是否携带嵌入式 P2P 动态库（用于防止官方原版自动更新覆盖增强版）
+/// 检测当前程序目录是否携带嵌入式 P2P 动态库（防止原版自动更新覆盖增强版）
 pub fn has_embedded_p2p_dll() -> bool {
     #[cfg(target_os = "windows")]
     let file_name = "rustdesk_p2p.dll";
@@ -900,212 +913,277 @@ pub fn has_embedded_p2p_dll() -> bool {
     candidate.is_file() && !has_reparse_point_in_chain(&candidate)
 }
 
-fn resolve_anchor_peers(file_cfg: Option<&serde_json::Value>) -> Vec<String> {
-    let opt_anchor = Config::get_option("p2p-anchor-server");
-    if !opt_anchor.trim().is_empty() {
-        return opt_anchor
-            .split(',')
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect();
+/// 当前进程是否处于“Windows 已安装版的普通桌面 GUI 客户端模式”：
+/// 该模式下必须严格委托 SYSTEM 服务中的单一 P2pEngine，严禁在 GUI 内私自拉起第二套引擎！
+pub fn is_service_managed_gui_mode() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        crate::platform::is_installed() && !crate::is_server()
     }
-
-    if let Some(val) = file_cfg {
-        if let Some(s) = val.get("anchor").and_then(|v| v.as_str()) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return vec![trimmed.to_owned()];
-            }
-        }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
     }
-
-    let mut anchors = Vec::new();
-    let custom_rs = Config::get_option("custom-rendezvous-server");
-    let candidates = if !custom_rs.trim().is_empty() {
-        vec![custom_rs]
-    } else {
-        Config::get_rendezvous_servers()
-    };
-
-    for raw in candidates {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let host = if trimmed.starts_with('[') {
-            trimmed
-                .split(']')
-                .next()
-                .map(|h| format!("{h}]"))
-                .unwrap_or_else(|| trimmed.to_owned())
-        } else {
-            trimmed.split(':').next().unwrap_or(trimmed).to_owned()
-        };
-        if !host.is_empty() {
-            anchors.push(format!("tcp://{}:21119", host));
-        }
-    }
-    anchors
 }
 
-fn resolve_network_credentials(file_cfg: Option<&serde_json::Value>) -> Option<(String, String)> {
-    let opt_name = Config::get_option("p2p-network-name");
-    let opt_secret = Config::get_option("p2p-network-secret");
-
-    let name = if !opt_name.trim().is_empty() {
-        opt_name.trim().to_owned()
-    } else {
-        file_cfg
-            .and_then(|v| v.get("network_name"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default()
-    };
-
-    let secret = if !opt_secret.trim().is_empty() {
-        opt_secret.trim().to_owned()
-    } else {
-        file_cfg
-            .and_then(|v| v.get("network_secret"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default()
-    };
-
-    if name.is_empty() || secret.len() < 12 {
-        return None;
+/// 当前进程是否以安装版 SYSTEM 服务身份托管唯一引擎
+pub fn is_service_owner_mode() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        crate::platform::is_installed() && crate::is_server()
     }
-    Some((name, secret))
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
 }
 
-fn clear_start_instant() {
+fn clear_runtime_state() {
     if let Some(m) = START_INSTANT.get() {
         if let Ok(mut g) = m.lock() {
             *g = None;
         }
     }
+    if let Some(m) = ACTIVE_FINGERPRINT.get() {
+        if let Ok(mut g) = m.lock() {
+            *g = None;
+        }
+    }
+    ENGINE_ROLE.store(ROLE_NONE, Ordering::Release);
+    HOST_BRIDGE_PORT.store(0, Ordering::Release);
 }
 
-/// 在调用方已持有 `LIFECYCLE_LOCK` 锁时执行引擎启动或角色升级（保证角色校验与后续绑定在同一临界区内完成）
-fn ensure_started_locked(is_host: bool) -> Option<&'static P2pDll> {
-    if !is_enabled() {
-        return None;
-    }
-    let dll = load_dll(is_host)?;
+fn resolve_runtime_config_for_local_engine(
+    local_id: &str,
+    service_system_only: bool,
+) -> Result<Option<ResolvedRuntimeP2pConfig>, String> {
+    let cfg_dir = p2p_config::p2p_config_dir()?;
+    p2p_config::resolve_active_runtime_config(&cfg_dir, local_id, service_system_only)
+}
 
-    let current_role = ENGINE_ROLE.load(Ordering::Acquire);
-    if current_role == ROLE_HOST_SERVICE || (!is_host && current_role == ROLE_CLIENT_GUI) {
-        return Some(dll);
+/// 在持有 5 秒有界 `LIFECYCLE_LOCK` 临界区内同步/热重载本进程唯一的 P2P 引擎：
+/// - 若 `host_bridge_port` 为 `Some(port)`（受控端/服务端），则使用精确设备 ID 启动并绑定 21118 桥接；
+/// - 若配置发生变更：严格按「停旧 -> 确认 5 秒内真实退出 -> 启新」顺序执行；停旧超时绝不拉起新代引擎；
+/// - 若为安装版普通桌面 GUI，直接拒绝本进程拉起，强制走服务管道。
+pub fn sync_or_reload_local_engine(host_bridge_port: Option<u16>) -> Result<bool, String> {
+    if is_service_managed_gui_mode() {
+        return Err("Windows 安装版 GUI 严禁本地启动第二套 P2P 引擎，请通过系统服务管道调用".to_owned());
+    }
+
+    let is_host = host_bridge_port.is_some();
+    let service_system_only = is_service_owner_mode();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let lock = LIFECYCLE_LOCK.get_or_init(TimedLifecycleLock::new);
+    let Some(_guard) = lock.try_lock_until(deadline) else {
+        let msg = "P2P 引擎热重载等待生命周期锁超时（5s），已拒绝启动新代实例".to_owned();
+        set_last_reload_error(Some(msg.clone()));
+        return Err(msg);
+    };
+
+    // 严格在 LIFECYCLE_LOCK 临界区内读取最新启用状态、设备 ID 与配置档案，
+    // 彻底消除并发切换开关或变更设备 ID 时旧调用将引擎回滚到旧状态的竞态。
+    let stop_running_locked = || -> Result<(), String> {
+        if ENGINE_ROLE.load(Ordering::Acquire) != ROLE_NONE {
+            if let Some(dll) = DLL_INSTANCE.get().and_then(|o| o.as_ref()) {
+                let rc = unsafe { (dll.stop)() };
+                if rc != 0 {
+                    let err = format!(
+                        "停止旧代 P2P 引擎失败 (rc={}, err={})",
+                        rc,
+                        take_last_error(dll)
+                    );
+                    set_last_reload_error(Some(err.clone()));
+                    return Err(err);
+                }
+            }
+            clear_runtime_state();
+        }
+        Ok(())
+    };
+
+    if !is_enabled() {
+        stop_running_locked()?;
+        set_active_routing_mode(RoutingSecurityMode::SmartHybrid);
+        set_last_reload_error(None);
+        return Ok(false);
     }
 
     let raw_id = Config::get_id();
-    if raw_id.trim().is_empty() {
-        return None;
+    let trimmed_id = raw_id.trim();
+    if trimmed_id.is_empty() {
+        return Ok(false);
     }
 
-    let file_cfg = match read_local_p2p_file_config(is_host) {
-        LocalConfigLoad::Loaded(v) => Some(v),
-        LocalConfigLoad::NotConfigured => None,
-        LocalConfigLoad::AccessDenied(p) => {
-            log::error!(
-                "无法读取嵌入式 P2P 配置文件 {:?}（权限被拒绝 PermissionDenied），请核查 ACL 授权给当前桌面/服务账户",
-                p
-            );
-            None
-        }
-        LocalConfigLoad::InvalidFormat(p, err) => {
-            log::warn!("嵌入式 P2P 配置文件 {:?} 格式无效: {}", p, err);
-            None
+    let desired = match resolve_runtime_config_for_local_engine(trimmed_id, service_system_only) {
+        Ok(opt) => opt,
+        Err(err) => {
+            set_last_reload_error(Some(err.clone()));
+            return Err(err);
         }
     };
 
-    let anchors = resolve_anchor_peers(file_cfg.as_ref());
-    if anchors.is_empty() {
-        log::debug!("未配置自建服务器锚点，跳过嵌入式 P2P 引擎启动");
-        return None;
-    }
-
-    let Some((net_name, net_secret)) = resolve_network_credentials(file_cfg.as_ref()) else {
-        log::info!("未提供有效的 P2P 私有网络密钥，安全沿用原生 RustDesk 传输");
-        return None;
+    let Some(resolved) = desired else {
+        // 用户禁用或未配置有效档案 -> 停掉已有实例
+        stop_running_locked()?;
+        set_active_routing_mode(RoutingSecurityMode::SmartHybrid);
+        set_last_reload_error(None);
+        return Ok(false);
     };
 
-    if is_host && current_role == ROLE_CLIENT_GUI {
-        if !dll.trusted_for_host {
-            log::error!("当前已加载的 DLL 未满足受保护目录策略，拒绝从 GUI 升级为 Host 角色");
-            return None;
-        }
-        log::info!("检测到同进程启动受控端服务，先停止旧 GUI P2P 实例再升级为精确设备 ID 角色");
+    let current_fp = ACTIVE_FINGERPRINT
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone());
+    let current_role = ENGINE_ROLE.load(Ordering::Acquire);
+    let current_port = HOST_BRIDGE_PORT.load(Ordering::Acquire);
+    let expected_role = if is_host {
+        ROLE_HOST_SERVICE
+    } else {
+        ROLE_PORTABLE_UNIFIED
+    };
+
+    // 配置指纹、角色和桥接端口均未变化 -> 幂等返回
+    if current_role == expected_role
+        && current_fp.as_deref() == Some(resolved.fingerprint.as_str())
+        && host_bridge_port.map(|p| p == current_port).unwrap_or(true)
+    {
+        set_active_routing_mode(resolved.profile.routing_mode);
+        set_last_reload_error(None);
+        return Ok(true);
+    }
+
+    let Some(dll) = load_dll(is_host || service_system_only) else {
+        let msg = "未能安全加载 rustdesk_p2p.dll (ABI v2)".to_owned();
+        set_last_reload_error(Some(msg.clone()));
+        return Err(msg);
+    };
+
+    // 若旧引擎正在运行，先执行有界显式停机；停机未确认成功绝不拉起新代引擎
+    if current_role != ROLE_NONE {
+        log::info!(
+            "检测到 P2P 配置档案变更（profile={}），开始显式断链并执行 5 秒有界热重载",
+            resolved.profile.name
+        );
         let stop_rc = unsafe { (dll.stop)() };
         if stop_rc != 0 {
-            log::warn!(
-                "角色升级前停止旧实例失败 (rc={}, err={})，保持原状态中止升级",
+            let err = format!(
+                "热重载停止旧代 P2P 引擎超时或失败 (rc={}, err={})，已拒绝拉起新代实例",
                 stop_rc,
                 take_last_error(dll)
             );
-            return None;
+            log::error!("{}", err);
+            set_last_reload_error(Some(err.clone()));
+            return Err(err);
         }
-        clear_start_instant();
-        HOST_BRIDGE_PORT.store(0, Ordering::Release);
-        ENGINE_ROLE.store(ROLE_NONE, Ordering::Release);
+        clear_runtime_state();
     }
 
-    let local_id = if is_host {
-        raw_id.trim().to_owned()
-    } else {
-        format!("{}-cli-{}", raw_id.trim(), std::process::id())
-    };
-
-    let cfg = serde_json::json!({
+    // 单引擎架构下，服务或便携进程均使用精确设备 ID（消除 -cli-PID 双节点重复与回环冲突）
+    let local_id = trimmed_id.to_owned();
+    let cfg_json = serde_json::json!({
         "local_id": local_id,
-        "anchor_peers": anchors,
-        "network_name": net_name,
-        "network_secret": net_secret,
-        "bypass_tun_proxy": true,
+        "anchor_peers": resolved.profile.anchors,
+        "network_name": resolved.profile.network_name,
+        "network_secret": resolved.network_secret,
+        "egress_policy": resolved.profile.egress_policy.as_engine_str(),
+        "physical_nic_name": resolved.profile.physical_nic_name,
+        "default_protocol": resolved.profile.default_protocol,
+        "enable_udp_fec": resolved.profile.enable_udp_fec,
+        "dataplane_tcp_buffer_bytes": (resolved.profile.dataplane_tcp_buffer_kib as usize) * 1024,
+        "copy_buffer_bytes": 128 * 1024,
+        "multi_thread_count": 4,
         "enable_kcp_proxy": false,
         "enable_quic_proxy": false,
     });
-    let cfg_bytes = cfg.to_string().into_bytes();
+    let cfg_bytes = cfg_json.to_string().into_bytes();
 
     let rc = unsafe { (dll.start_with_len)(cfg_bytes.as_ptr(), cfg_bytes.len()) };
-    if rc == 0 {
-        let start_slot = START_INSTANT.get_or_init(|| Mutex::new(None));
-        if let Ok(mut guard_ts) = start_slot.lock() {
-            *guard_ts = Some(std::time::Instant::now());
+    if rc != 0 {
+        let err = format!("启动嵌入式 P2P 引擎失败: {}", take_last_error(dll));
+        log::warn!("{}", err);
+        set_last_reload_error(Some(err.clone()));
+        return Err(err);
+    }
+
+    if let Some(port) = host_bridge_port {
+        if port > 0 {
+            let bridge_rc = unsafe { (dll.start_host_bridge)(port) };
+            if bridge_rc != 0 {
+                let err = format!("绑定受控端 P2P 桥接端口 {} 失败: {}", port, take_last_error(dll));
+                log::warn!("{}", err);
+                let _ = unsafe { (dll.stop)() };
+                clear_runtime_state();
+                set_last_reload_error(Some(err.clone()));
+                return Err(err);
+            }
+            HOST_BRIDGE_PORT.store(port, Ordering::Release);
         }
-        let next_role = if is_host {
-            ROLE_HOST_SERVICE
-        } else {
-            ROLE_CLIENT_GUI
-        };
-        ENGINE_ROLE.store(next_role, Ordering::Release);
-        log::info!(
-            "嵌入式 P2P 引擎启动成功: id={}, role={}, anchors={:?}",
-            local_id,
-            if is_host { "host" } else { "client" },
-            anchors
-        );
-        Some(dll)
-    } else {
-        log::warn!("嵌入式 P2P 引擎启动失败: {}", take_last_error(dll));
-        None
+    }
+
+    let start_slot = START_INSTANT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = start_slot.lock() {
+        *g = Some(Instant::now());
+    }
+    let fp_slot = ACTIVE_FINGERPRINT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = fp_slot.lock() {
+        *g = Some(resolved.fingerprint);
+    }
+    set_active_routing_mode(resolved.profile.routing_mode);
+    ENGINE_ROLE.store(expected_role, Ordering::Release);
+    set_last_reload_error(None);
+
+    log::info!(
+        "嵌入式 P2P 引擎 V2 已就绪: id={}, profile={}, egress={}, protocol={}, tcp_buf={}KiB, routing={}",
+        local_id,
+        resolved.profile.name,
+        resolved.profile.egress_policy.as_engine_str(),
+        resolved.profile.default_protocol,
+        resolved.profile.dataplane_tcp_buffer_kib,
+        resolved.profile.routing_mode.as_str(),
+    );
+    Ok(true)
+}
+
+/// 登记受控端本地回环桥接端口（首次启动时即使尚未配置档案也先记住端口，供菜单首次保存配置后同步热重载）
+pub fn register_host_bridge_port(local_rustdesk_port: u16) {
+    if local_rustdesk_port > 0 {
+        REGISTERED_HOST_BRIDGE_PORT.store(local_rustdesk_port, Ordering::Release);
     }
 }
 
-pub fn ensure_started(is_host: bool) -> bool {
-    if !is_enabled() {
+/// 便携模式或服务端确保本地引擎已启动/按最新配置同步（安装版 GUI 禁止调用本函数启动本地引擎）
+pub fn ensure_started_local(is_host: bool) -> bool {
+    if is_service_managed_gui_mode() {
         return false;
     }
-    let current_role = ENGINE_ROLE.load(Ordering::Acquire);
-    if current_role == ROLE_HOST_SERVICE || (!is_host && current_role == ROLE_CLIENT_GUI) {
-        return true;
+    if is_host {
+        let port = REGISTERED_HOST_BRIDGE_PORT
+            .load(Ordering::Acquire)
+            .max(HOST_BRIDGE_PORT.load(Ordering::Acquire));
+        if port == 0 {
+            return false;
+        }
+        return sync_or_reload_local_engine(Some(port)).unwrap_or(false);
     }
-    let lock = LIFECYCLE_LOCK.get_or_init(TimedLifecycleLock::new);
-    let _guard = lock.lock();
-    ensure_started_locked(is_host).is_some()
+    sync_or_reload_local_engine(None).unwrap_or(false)
 }
 
-pub fn is_warm() -> bool {
+/// 供系统服务管理管道在配置变更后同步执行 5 秒有界热重载并返回真实结果
+pub fn reload_host_bridge_now() -> Result<bool, String> {
+    if is_service_managed_gui_mode() {
+        return Err("安装版 GUI 禁止直接操作本地引擎".to_owned());
+    }
+    let port = REGISTERED_HOST_BRIDGE_PORT
+        .load(Ordering::Acquire)
+        .max(HOST_BRIDGE_PORT.load(Ordering::Acquire));
+    if port == 0 {
+        return Err("受控端本地 P2P 桥接端口尚未就绪，请稍后重试".to_owned());
+    }
+    sync_or_reload_local_engine(Some(port))
+}
+
+pub fn is_warm_local() -> bool {
     START_INSTANT
         .get()
         .and_then(|m| m.lock().ok())
@@ -1114,48 +1192,19 @@ pub fn is_warm() -> bool {
         .unwrap_or(false)
 }
 
-/// 受控端注册本机回环桥接端口：在同一 `LIFECYCLE_LOCK` 临界区内原子确认 Host 角色并提交绑定；
-/// 仅对相同目标端口返回幂等成功，若更换端口则明确报错拒绝静默沿用旧端口。
+/// 受控端注册本机回环桥接端口（并支持配置变更后的无缝 5 秒有界热重载）
 pub fn start_host_bridge(local_rustdesk_port: u16) -> bool {
-    if !is_enabled() || local_rustdesk_port == 0 {
+    if local_rustdesk_port == 0 {
         return false;
     }
-    let lock = LIFECYCLE_LOCK.get_or_init(TimedLifecycleLock::new);
-    let _guard = lock.lock();
-
-    let Some(dll) = ensure_started_locked(true) else {
-        return false;
-    };
-    if ENGINE_ROLE.load(Ordering::Acquire) != ROLE_HOST_SERVICE {
+    register_host_bridge_port(local_rustdesk_port);
+    if !is_enabled() {
         return false;
     }
-    let existing_port = HOST_BRIDGE_PORT.load(Ordering::Acquire);
-    if existing_port == local_rustdesk_port {
-        return true;
-    }
-    if existing_port != 0 {
-        log::error!(
-            "受控端 P2P 桥接已绑定至本机端口 {}，拒绝静默切换至 {}，请先停止再重绑",
-            existing_port,
-            local_rustdesk_port
-        );
-        return false;
-    }
-    let rc = unsafe { (dll.start_host_bridge)(local_rustdesk_port) };
-    if rc == 0 {
-        HOST_BRIDGE_PORT.store(local_rustdesk_port, Ordering::Release);
-        log::info!(
-            "受控端嵌入式 P2P 桥接已就绪: virtual:21118 -> 127.0.0.1:{}",
-            local_rustdesk_port
-        );
-        true
-    } else {
-        log::warn!("启动受控端 P2P 桥接失败: {}", take_last_error(dll));
-        false
-    }
+    sync_or_reload_local_engine(Some(local_rustdesk_port)).unwrap_or(false)
 }
 
-pub fn peer_state(peer_id: &str) -> i32 {
+pub fn peer_state_local(peer_id: &str) -> i32 {
     if ENGINE_ROLE.load(Ordering::Acquire) == ROLE_NONE {
         return 0;
     }
@@ -1168,30 +1217,7 @@ pub fn peer_state(peer_id: &str) -> i32 {
     unsafe { (dll.peer_state)(c_id.as_ptr()) }
 }
 
-pub fn open_client_tunnel(peer_id: &str, one_shot: bool) -> Option<u16> {
-    if !ensure_started(false) {
-        return None;
-    }
-    let dll = load_dll(false)?;
-    let c_id = CString::new(peer_id.trim()).ok()?;
-    let mut local_port: u16 = 0;
-    let rc = unsafe {
-        (dll.open_client_tunnel)(c_id.as_ptr(), if one_shot { 1 } else { 0 }, &mut local_port)
-    };
-    if rc == 0 && local_port > 0 {
-        Some(local_port)
-    } else {
-        log::warn!(
-            "打开控制端 P2P 隧道失败 (peer={}): {}",
-            peer_id,
-            take_last_error(dll)
-        );
-        None
-    }
-}
-
-#[allow(dead_code)]
-pub fn get_status_json() -> Option<String> {
+pub fn get_status_json_local() -> Option<String> {
     if ENGINE_ROLE.load(Ordering::Acquire) == ROLE_NONE {
         return None;
     }
@@ -1207,8 +1233,129 @@ pub fn get_status_json() -> Option<String> {
     }
 }
 
-/// 停止嵌入式 P2P 引擎：在 5 秒总截止时间预算内获取 `LIFECYCLE_LOCK` 并在锁内读取 `DLL_INSTANCE`，
-/// 仅在确认底层真实清理完成后才清除角色、已绑定端口与预热时间戳；锁等待超时或清理失败均返回 false 供重试。
+/// 查询当前宿主物理网卡列表 JSON（安全脱敏，仅返回非虚拟物理网卡信息）
+pub fn list_physical_nics_json_local() -> String {
+    let Some(dll) = load_dll(false) else {
+        return "[]".to_owned();
+    };
+    unsafe {
+        let ptr = (dll.list_physical_nics_json)();
+        if ptr.is_null() {
+            return "[]".to_owned();
+        }
+        let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        (dll.free_string)(ptr);
+        s
+    }
+}
+
+/// 零回环进程内数据流句柄（Drop 自动调用 `rd_p2p_stream_close` 防止泄漏）
+pub struct LocalP2pStreamHandle {
+    handle: u64,
+}
+
+impl LocalP2pStreamHandle {
+    pub fn open(peer_id: &str) -> Result<Self, String> {
+        if ENGINE_ROLE.load(Ordering::Acquire) == ROLE_NONE {
+            return Err("嵌入式 P2P 引擎未运行".to_owned());
+        }
+        let dll = load_dll(false).ok_or_else(|| "未能加载 rustdesk_p2p.dll".to_owned())?;
+        let c_id = CString::new(peer_id.trim()).map_err(|_| "无效的 peer_id".to_owned())?;
+        let mut handle: u64 = 0;
+        let rc = unsafe { (dll.stream_open)(c_id.as_ptr(), &mut handle) };
+        if rc == 0 && handle != 0 {
+            Ok(Self { handle })
+        } else {
+            Err(format!(
+                "打开零回环 P2P 流失败 (peer={}): {}",
+                peer_id,
+                take_last_error(dll)
+            ))
+        }
+    }
+
+    pub fn raw_handle(&self) -> u64 {
+        self.handle
+    }
+
+    /// 阻塞读取数据（供 spawn_blocking 泵调用）：>0 读到字节数，0 EOF，-1 超时无数据，<-1 出错
+    pub fn read_blocking(handle: u64, buf: &mut [u8], timeout_ms: u32) -> isize {
+        let Some(dll) = load_dll(false) else {
+            return -2;
+        };
+        unsafe { (dll.stream_read)(handle, buf.as_mut_ptr(), buf.len(), timeout_ms) }
+    }
+
+    /// 阻塞写入数据（供 spawn_blocking 泵调用）：>0 写入字节数，-1 超时，<-1 出错
+    pub fn write_blocking(handle: u64, buf: &[u8], timeout_ms: u32) -> isize {
+        let Some(dll) = load_dll(false) else {
+            return -2;
+        };
+        unsafe { (dll.stream_write)(handle, buf.as_ptr(), buf.len(), timeout_ms) }
+    }
+
+    pub fn shutdown_handle(handle: u64) {
+        if let Some(dll) = load_dll(false) {
+            unsafe {
+                let _ = (dll.stream_shutdown)(handle);
+            }
+        }
+    }
+}
+
+impl Drop for LocalP2pStreamHandle {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            if let Some(dll) = load_dll(false) {
+                unsafe {
+                    let _ = (dll.stream_close)(self.handle);
+                }
+            }
+            self.handle = 0;
+        }
+    }
+}
+
+/// 组装脱敏后的仪表盘 JSON（可供服务管道与便携版 UI 共用，严禁包含任何密钥）
+pub fn build_local_dashboard_json() -> String {
+    let service_owner = is_service_owner_mode();
+    let store: P2pProfilesStore = p2p_config::p2p_config_dir()
+        .and_then(|d| {
+            let _ = p2p_config::migrate_legacy_plain_config_if_needed(&d, service_owner);
+            p2p_config::load_profiles_store_from(&d)
+        })
+        .unwrap_or_default();
+
+    let engine_status: serde_json::Value = get_status_json_local()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "running": false,
+                "peers": []
+            })
+        });
+
+    let physical_nics: serde_json::Value =
+        serde_json::from_str(&list_physical_nics_json_local()).unwrap_or_else(|_| serde_json::json!([]));
+
+    let payload = serde_json::json!({
+        "mode": if service_owner { "service_installed" } else { "portable" },
+        "service_connected": true,
+        "has_dll": has_embedded_p2p_dll(),
+        "abi_version": EXPECTED_ABI_VERSION,
+        "enabled": store.enabled && is_enabled(),
+        "active_profile_id": store.active_profile_id,
+        "profiles": store.profiles,
+        "engine_status": engine_status,
+        "physical_nics": physical_nics,
+        "routing_mode": active_routing_mode_local().as_str(),
+        "video_quality_preset": p2p_config::VideoQualityPreset::current().as_str(),
+        "last_reload_error": last_reload_error(),
+    });
+    payload.to_string()
+}
+
+/// 停止嵌入式 P2P 引擎：在 5 秒总截止时间预算内获取 `LIFECYCLE_LOCK`，确认底层真实退出后清除状态
 pub fn stop() -> bool {
     let deadline = Instant::now() + Duration::from_secs(5);
     let lock = LIFECYCLE_LOCK.get_or_init(TimedLifecycleLock::new);
@@ -1217,16 +1364,12 @@ pub fn stop() -> bool {
         return false;
     };
     let Some(dll) = DLL_INSTANCE.get().and_then(|opt| opt.as_ref()) else {
-        clear_start_instant();
-        ENGINE_ROLE.store(ROLE_NONE, Ordering::Release);
-        HOST_BRIDGE_PORT.store(0, Ordering::Release);
+        clear_runtime_state();
         return true;
     };
     let rc = unsafe { (dll.stop)() };
     if rc == 0 {
-        clear_start_instant();
-        ENGINE_ROLE.store(ROLE_NONE, Ordering::Release);
-        HOST_BRIDGE_PORT.store(0, Ordering::Release);
+        clear_runtime_state();
         true
     } else {
         log::warn!(
@@ -1244,7 +1387,6 @@ mod tests {
 
     #[test]
     fn embedded_p2p_enabled_by_default_and_disabled_only_explicitly() {
-        // 未配置或显式设为 N/false/0 时必须默认启用，防止 option2bool 默认 true 反转陷阱复发
         assert!(!is_disable_option_active(""));
         assert!(!is_disable_option_active("   "));
         assert!(!is_disable_option_active("N"));
@@ -1252,7 +1394,6 @@ mod tests {
         assert!(!is_disable_option_active("0"));
         assert!(!is_disable_option_active("false"));
 
-        // 仅显式禁用值才关闭嵌入式 P2P
         assert!(is_disable_option_active("Y"));
         assert!(is_disable_option_active("y"));
         assert!(is_disable_option_active(" 1 "));
@@ -1261,19 +1402,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_network_credentials_enforces_min_secret_length() {
-        let short = serde_json::json!({
-            "network_name": "demo-mesh",
-            "network_secret": "too-short"
-        });
-        assert!(resolve_network_credentials(Some(&short)).is_none());
-
-        let valid = serde_json::json!({
-            "network_name": "demo-mesh",
-            "network_secret": "0123456789abcdef"
-        });
-        let (name, secret) = resolve_network_credentials(Some(&valid)).expect("valid creds");
-        assert_eq!(name, "demo-mesh");
-        assert_eq!(secret, "0123456789abcdef");
+    fn expected_abi_version_is_v2() {
+        assert_eq!(EXPECTED_ABI_VERSION, 2);
     }
 }

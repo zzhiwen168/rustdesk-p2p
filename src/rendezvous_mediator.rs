@@ -1483,12 +1483,14 @@ async fn direct_server(server: ServerPtr) {
     }
 }
 
-/// 嵌入式 EasyTier P2P 引擎专用本机回环入口（仅监听 127.0.0.1 随机端口，不对外网暴露）。
-/// 受控端启动后自动拉起 `rustdesk_p2p.dll` 并将虚拟端口 21118 流量转发到此回环监听端口。
+/// 嵌入式 EasyTier P2P 引擎专用服务入口（仅监听 127.0.0.1 随机端口供本机入站桥接，并启动双向认证双命名管道）。
+/// - 系统服务模式：独占托管唯一 `P2pEngine`，同时响应菜单配置变更事件执行 5 秒有界断链重连热重载；
+/// - 响应 `stop-service` 实时停服与恢复。
 async fn p2p_local_server(server: ServerPtr) {
-    if !crate::p2p_bridge::is_enabled() {
-        return;
-    }
+    // 仅在 Windows 安装版系统服务进程内启动双双向认证命名管道（Admin 配置管道 + Session 数据/状态管道）
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    crate::p2p_ipc::start_service_pipes_if_needed();
+
     let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
         Ok(l) => l,
         Err(err) => {
@@ -1503,39 +1505,19 @@ async fn p2p_local_server(server: ServerPtr) {
             return;
         }
     };
-
-    // 等待 RustDesk ID 与自建服务器配置就绪后在阻塞线程池启动嵌入式 P2P 桥接（不阻塞异步执行器）
-    loop {
-        if !option2bool("stop-service", &Config::get_option("stop-service"))
-            && !Config::get_id().trim().is_empty()
-        {
-            let started = match tokio::task::spawn_blocking(move || {
-                crate::p2p_bridge::start_host_bridge(local_port)
-            })
-            .await
-            {
-                Ok(ok) => ok,
-                Err(err) => {
-                    log::error!("启动嵌入式 P2P 受控端桥接任务异常中止: {}", err);
-                    false
-                }
-            };
-            if started {
-                break;
-            }
-        }
-        sleep(3.).await;
-    }
+    crate::p2p_bridge::register_host_bridge_port(local_port);
 
     log::info!(
-        "嵌入式 P2P 本地回环服务已就绪: 127.0.0.1:{}",
+        "嵌入式 P2P 受控端本地桥接入口已绑定: 127.0.0.1:{}",
         local_port
     );
 
+    let reload_notify = crate::p2p_bridge::config_reload_notify();
     let mut bridge_paused = false;
+    let mut last_sync_check = Instant::now() - Duration::from_secs(10);
+
     loop {
         if option2bool("stop-service", &Config::get_option("stop-service")) {
-            // 受控端停服时同步关闭嵌入式 P2P 虚拟监听 21118；仅在确认 stop 返回 true 时才标记已暂停，失败持续重试
             if !bridge_paused {
                 let stopped = match tokio::task::spawn_blocking(crate::p2p_bridge::stop).await {
                     Ok(ok) => ok,
@@ -1551,42 +1533,50 @@ async fn p2p_local_server(server: ServerPtr) {
             sleep(1.).await;
             continue;
         }
-        if bridge_paused {
-            // 仅在服务恢复且本地监听已处于活跃状态时，在阻塞线程池重新拉起虚拟 21118 桥接
-            let started = match tokio::task::spawn_blocking(move || {
-                crate::p2p_bridge::start_host_bridge(local_port)
-            })
-            .await
-            {
-                Ok(ok) => ok,
-                Err(err) => {
-                    log::error!("启动嵌入式 P2P 受控端桥接任务异常中止: {}", err);
-                    false
-                }
-            };
-            if started {
+
+        if bridge_paused || last_sync_check.elapsed() >= Duration::from_secs(5) {
+            if crate::p2p_bridge::is_enabled() && !Config::get_id().trim().is_empty() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::p2p_bridge::start_host_bridge(local_port)
+                })
+                .await;
                 bridge_paused = false;
             }
+            last_sync_check = Instant::now();
         }
-        if let Ok(Ok((stream, addr))) = hbb_common::timeout(1000, listener.accept()).await {
-            stream.set_nodelay(true).ok();
-            let local_addr = stream
-                .local_addr()
-                .unwrap_or(Config::get_any_listen_addr(true));
-            log::info!("收到嵌入式 P2P 入站连接（启用原生端到端公钥握手）: {}", addr);
-            let server = server.clone();
-            tokio::spawn(async move {
-                allow_err!(
-                    crate::server::create_tcp_connection(
-                        server,
-                        hbb_common::Stream::from(stream, local_addr),
-                        addr,
-                        true,
-                        ConnectionMeta::default(),
-                    )
-                    .await
-                );
-            });
+
+        tokio::select! {
+            _ = reload_notify.notified() => {
+                log::info!("收到 P2P 配置热重载通知，立即在服务进程内执行有界同步");
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::p2p_bridge::start_host_bridge(local_port)
+                })
+                .await;
+                bridge_paused = false;
+                last_sync_check = Instant::now();
+            }
+            accept_res = tokio::time::timeout(Duration::from_secs(1), listener.accept()) => {
+                if let Ok(Ok((stream, addr))) = accept_res {
+                    stream.set_nodelay(true).ok();
+                    let local_addr = stream
+                        .local_addr()
+                        .unwrap_or(Config::get_any_listen_addr(true));
+                    log::info!("收到嵌入式 P2P 入站连接（启用原生端到端公钥握手）: {}", addr);
+                    let server = server.clone();
+                    tokio::spawn(async move {
+                        allow_err!(
+                            crate::server::create_tcp_connection(
+                                server,
+                                hbb_common::Stream::from(stream, local_addr),
+                                addr,
+                                true,
+                                ConnectionMeta::default(),
+                            )
+                            .await
+                        );
+                    });
+                }
+            }
         }
     }
 }

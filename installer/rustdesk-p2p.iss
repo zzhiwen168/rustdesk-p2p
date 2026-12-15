@@ -1,27 +1,25 @@
-﻿; 文件功能：RustDesk 1.5.3（嵌入式 EasyTier P2P 一体化版）Windows x64 标准安装程序脚本（Inno Setup 6）
-; 安全信任边界与 ACL 设计：
-; 1. 管理员版严格固定安装至系统受管理员保护目录 `{autopf}\RustDesk-P2P`（`DisableDirPage=yes`、`UsePreviousAppDir=no`，
-;    `PrepareToInstall` 通过 `GetFullPathNameW` 精确比对规范化路径并验证本地固定 NTFS 卷）。
-; 2. 零 TOCTOU / 零硬链接 / 零配置权限扩大窗口：
+﻿; 文件功能：RustDesk 1.5.3（嵌入式 EasyTier P2P V2 一体化版）Windows x64 标准安装程序脚本（Inno Setup 6）
+; V2 架构精简与安全信任边界设计：
+; 1. 移除安装期 4 字段 P2P 凭据向导页与 `/GUISID` 复杂参数：所有 P2P 服务器档案、出口策略与加密密钥均迁移至
+;    软件内「设置 -> 网络 -> P2P 加速网络」菜单，通过按需 UAC 提权对话框与 LocalSystem DPAPI 加密实时热重载，
+;    中途更换服务器或轮换密钥完全无需重新安装！
+; 2. 固定安装至系统受管理员保护目录 `{autopf}\RustDesk-P2P`（`DisableDirPage=yes`、`UsePreviousAppDir=no`），
+;    `PrepareToInstall` 通过 `GetFullPathNameW` 严格核验规范化路径与本地固定 NTFS 卷。
+; 3. 零 TOCTOU / 零硬链接 / 零配置权限扩大窗口：
 ;    - 所有目录与文件检查及 ACL 修改均通过 `CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)`
-;      获取内核句柄后，在同一句柄上调用 `GetFileInformationByHandle`（拦截重解析点与 `nNumberOfLinks > 1` 硬链接）、
-;      `GetSecurityInfo`（二进制解析每条 ACE 的 AceType/AceFlags/AccessMask/SID）与 `SetSecurityInfo`；
-;    - 拒绝原地接管既有 Owner 异常或允许非管理员写入的不安全旧目录树；枚举子项遇错误直接中止；
-;    - 锁定 `{app}` 时**明确排除 `config` 子树**，`config` 永远只套用私有策略，绝不向 `Users (BU)` 短暂开放凭据。
-; 3. 明确区分 `/GUISID=<SID>`（调用 `LookupAccountSidW` 验证确为 `SidTypeUser`）、`/CLEARGUISID=1`（显式清除）
-;    与省略两者（静默升级时保留既有已通过校验的 GUI SID 授权）。
-; 4. 零明文窗口独占创建与单次原子替换：
-;    - 用 `CreateFileW(CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT, dwShareMode=0)` 创建 0 字节临时文件 ->
-;      先在空文件句柄上施加并二进制核验 Protected DACL -> 再 `WriteFile` + `FlushFileBuffers` -> 关闭句柄 ->
-;      单次 `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` 原子替换（失败保留旧配置并经 `GetCustomSetupExitCode` 返回 1603）。
+;      获取内核句柄后，在同一句柄上调用 `GetFileInformationByHandle`、`GetSecurityInfo` 与 `SetSecurityInfo`；
+;    - 锁定 `{app}` 时**明确排除 `config` 子树**，`config` 目录严格锁死为 `SYSTEM + Administrators` 独占访问，
+;      普通桌面 GUI 通过双向认证的 Named Pipe 与服务通信，不再需要任何文件级读取权限；
+;    - 非破坏性覆盖升级：保留既有 `config\p2p_profiles.json`、`config\p2p_secrets.dpapi` 及历史旧版
+;      `config\p2p_config.json`（交由系统服务首次启动时自动加密迁移至 DPAPI 并销毁明文）。
 
 #define MyAppName "RustDesk P2P 增强版"
-#define MyAppVersion "1.5.3-p2p.4"
+#define MyAppVersion "1.5.3-p2p.5"
 #define MyAppPublisher "RustDesk P2P 社区优化版"
 #define MyAppExeName "RustDesk.exe"
 #define ProductMarker ".rustdesk-p2p-app.marker"
 #ifndef MyBuildDate
-  #define MyBuildDate "2026-12-06 00:00"
+  #define MyBuildDate "2026-12-15 00:00"
 #endif
 
 [Setup]
@@ -52,7 +50,7 @@ Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："
-Name: "installservice"; Description: "注册为 Windows 系统服务（推荐：消除“未安装”提示并支持 UAC/管理员窗口控制）"; GroupDescription: "系统集成："
+Name: "installservice"; Description: "注册为 Windows 系统服务（强烈推荐：由 SYSTEM 单引擎托管 P2P 并支持 UAC/锁屏控制）"; GroupDescription: "系统集成："
 
 [Dirs]
 Name: "{app}"
@@ -62,19 +60,23 @@ Name: "{app}\config"
 Source: "..\rustdesk-out\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "启动 RustDesk P2P 增强版（内置 EasyTier P2P 穿透）"
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "启动 RustDesk P2P 增强版（内置 EasyTier P2P 穿透）"
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "启动 RustDesk P2P 增强版（V2 菜单热配置 + EasyTier P2P）"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "启动 RustDesk P2P 增强版（V2 菜单热配置 + EasyTier P2P）"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "启动 RustDesk P2P 增强版（内置 EasyTier P2P 穿透）"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "启动 RustDesk P2P 增强版（V2 菜单热配置 + EasyTier P2P）"; Tasks: desktopicon
 Name: "{commonstartup}\RustDesk Tray"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--tray"; Comment: "RustDesk P2P 系统托盘"; Tasks: installservice
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 {#MyAppName}（可在「设置 -> 网络」随时配置或更换 P2P 服务器）"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallDelete]
 Type: files; Name: "{app}\{#ProductMarker}"
 Type: files; Name: "{app}\config\p2p_config.json"
 Type: files; Name: "{app}\config\p2p_config.json.tmp.*"
+Type: files; Name: "{app}\config\p2p_profiles.json"
+Type: files; Name: "{app}\config\p2p_profiles.json.tmp.*"
+Type: files; Name: "{app}\config\p2p_secrets.dpapi"
+Type: files; Name: "{app}\config\p2p_secrets.dpapi.tmp.*"
 Type: dirifempty; Name: "{app}\config"
 
 [Code]
@@ -82,7 +84,6 @@ const
   RD_FILE_ATTRIBUTE_DIRECTORY = $00000010;
   RD_FILE_ATTRIBUTE_NORMAL = $00000080;
   RD_FILE_ATTRIBUTE_REPARSE_POINT = $00000400;
-  RD_INVALID_FILE_ATTRIBUTES = $FFFFFFFF;
   RD_INVALID_HANDLE_VALUE = $FFFFFFFF;
   RD_MOVEFILE_REPLACE_EXISTING = $00000001;
   RD_MOVEFILE_WRITE_THROUGH = $00000008;
@@ -95,13 +96,10 @@ const
   RD_ERROR_SUCCESS = 0;
   RD_ERROR_FILE_NOT_FOUND = 2;
   RD_ERROR_NO_MORE_FILES = 18;
-  RD_TOKEN_QUERY = $0008;
-  RD_TOKEN_USER = 1;
   RD_ACL_SIZE_INFORMATION = 2;
   RD_ACCESS_ALLOWED_ACE_TYPE = 0;
   RD_ACCESS_DENIED_ACE_TYPE = 1;
   RD_INHERIT_ONLY_ACE = $08;
-  RD_SID_TYPE_USER = 1;
   RD_DRIVE_FIXED = 3;
   RD_READ_CONTROL = $00020000;
   RD_WRITE_DAC = $00040000;
@@ -113,9 +111,13 @@ const
   RD_FILE_FLAG_OPEN_REPARSE_POINT = $00200000;
   RD_FILE_FLAG_BACKUP_SEMANTICS = $02000000;
   RD_FILE_SHARE_READ_WRITE_DEL = $00000007;
-  // FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_WRITE_EA|FILE_DELETE_CHILD|FILE_WRITE_ATTRIBUTES|DELETE|WRITE_DAC|WRITE_OWNER|GENERIC_WRITE|GENERIC_ALL
   RD_WRITE_OR_MODIFY_MASK = $500D0156;
   RD_TRUSTED_INSTALLER_SID = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464';
+  RD_SC_MANAGER_CONNECT = $0001;
+  RD_SERVICE_QUERY_STATUS = $0004;
+  RD_SERVICE_STOPPED = $00000001;
+  RD_SERVICE_RUNNING = $00000004;
+  RD_ERROR_SERVICE_DOES_NOT_EXIST = 1060;
 
 type
   TByHandleFileInfo = record
@@ -147,8 +149,16 @@ type
     Mask: DWORD;
   end;
 
-function GetFileAttributesW(lpFileName: string): DWORD;
-  external 'GetFileAttributesW@kernel32.dll stdcall';
+  TServiceStatus = record
+    dwServiceType: DWORD;
+    dwCurrentState: DWORD;
+    dwControlsAccepted: DWORD;
+    dwWin32ExitCode: DWORD;
+    dwServiceSpecificExitCode: DWORD;
+    dwCheckPoint: DWORD;
+    dwWaitHint: DWORD;
+  end;
+
 function GetFullPathNameW(lpFileName: string; nBufferLength: DWORD; lpBuffer: string; lpFilePart: Cardinal): DWORD;
   external 'GetFullPathNameW@kernel32.dll stdcall';
 function GetDriveTypeW(lpRootPathName: string): DWORD;
@@ -182,8 +192,6 @@ function GetFileInformationByHandle(hFile: THandle; var lpFileInformation: TByHa
   external 'GetFileInformationByHandle@kernel32.dll stdcall';
 function MoveFileExW(lpExistingFileName, lpNewFileName: string; dwFlags: DWORD): Integer;
   external 'MoveFileExW@kernel32.dll stdcall';
-function GetCurrentProcess: THandle;
-  external 'GetCurrentProcess@kernel32.dll stdcall';
 function GetCurrentProcessId: DWORD;
   external 'GetCurrentProcessId@kernel32.dll stdcall';
 function GetTickCount: DWORD;
@@ -199,24 +207,8 @@ function lstrcpynW(lpString1: string; lpString2: Cardinal; iMaxLength: Integer):
 procedure CopyAcePrefix(var Destination: TAcePrefix; Source: Cardinal; Length: DWORD);
   external 'RtlMoveMemory@kernel32.dll stdcall';
 
-function OpenProcessToken(ProcessHandle: THandle; DesiredAccess: DWORD; var TokenHandle: THandle): Integer;
-  external 'OpenProcessToken@advapi32.dll stdcall';
-function GetTokenInformation(TokenHandle: THandle; TokenInformationClass: DWORD; var TokenInformation: Byte; TokenInformationLength: DWORD; var ReturnLength: DWORD): Integer;
-  external 'GetTokenInformation@advapi32.dll stdcall';
 function ConvertSidToStringSidW(Sid: Cardinal; var StringSid: Cardinal): Integer;
   external 'ConvertSidToStringSidW@advapi32.dll stdcall';
-function ConvertStringSidToSidW(StringSid: string; var Sid: Cardinal): Integer;
-  external 'ConvertStringSidToSidW@advapi32.dll stdcall';
-function LookupAccountSidW(
-  lpSystemName: string;
-  lpSid: Cardinal;
-  lpName: string;
-  var cchName: DWORD;
-  lpReferencedDomainName: string;
-  var cchReferencedDomainName: DWORD;
-  var peUse: DWORD
-): Integer;
-  external 'LookupAccountSidW@advapi32.dll stdcall';
 function ConvertStringSecurityDescriptorToSecurityDescriptorW(
   StringSecurityDescriptor: string;
   StringSDRevision: DWORD;
@@ -266,13 +258,17 @@ function GetAclInformation(
   external 'GetAclInformation@advapi32.dll stdcall';
 function GetAce(pAcl: Cardinal; dwAceIndex: DWORD; var pAce: Cardinal): Integer;
   external 'GetAce@advapi32.dll stdcall';
+function OpenSCManagerW(lpMachineName, lpDatabaseName: Cardinal; dwDesiredAccess: DWORD): THandle;
+  external 'OpenSCManagerW@advapi32.dll stdcall';
+function OpenServiceW(hSCManager: THandle; lpServiceName: string; dwDesiredAccess: DWORD): THandle;
+  external 'OpenServiceW@advapi32.dll stdcall';
+function QueryServiceStatus(hService: THandle; var lpServiceStatus: TServiceStatus): Integer;
+  external 'QueryServiceStatus@advapi32.dll stdcall';
+function CloseServiceHandle(hSCObject: THandle): Integer;
+  external 'CloseServiceHandle@advapi32.dll stdcall';
 
 var
-  P2pPage: TInputQueryWizardPage;
   SetupFailedExitCode: Integer;
-  ParamGuiSid: string;
-  ParamClearGuiSid: Boolean;
-  EffectiveGuiSid: string;
 
 function ReadWidePtrToString(Ptr: Cardinal): string;
 var
@@ -348,66 +344,6 @@ begin
   Result := (CompareText(FsName, 'NTFS') = 0);
 end;
 
-// 严格校验字符串为合法本地/域用户 SID 且经 LookupAccountSidW 确认为 SidTypeUser 账户
-function IsVerifiedUserAccountSid(const S: string): Boolean;
-var
-  I: Integer;
-  Ch: Char;
-  SidPtr: Cardinal;
-  NameBuf, DomBuf: string;
-  NameLen, DomLen, SidUse: DWORD;
-begin
-  Result := False;
-  if (Length(S) < 12) or (Length(S) > 128) then
-    Exit;
-  if Copy(UpperCase(S), 1, 7) <> 'S-1-5-2' then
-    Exit;
-  for I := 1 to Length(S) do
-  begin
-    Ch := S[I];
-    if not (((Ch >= '0') and (Ch <= '9')) or (Ch = '-') or (Ch = 'S') or (Ch = 's')) then
-      Exit;
-  end;
-
-  SidPtr := 0;
-  if (ConvertStringSidToSidW(S, SidPtr) = 0) or (SidPtr = 0) then
-    Exit;
-  try
-    SetLength(NameBuf, 256);
-    SetLength(DomBuf, 256);
-    NameLen := 255;
-    DomLen := 255;
-    SidUse := 0;
-    if (LookupAccountSidW('', SidPtr, NameBuf, NameLen, DomBuf, DomLen, SidUse) <> 0) and
-       (SidUse = RD_SID_TYPE_USER) then
-      Result := True;
-  finally
-    LocalFree(SidPtr);
-  end;
-end;
-
-function GetProcessTokenUserSid: string;
-var
-  Token: THandle;
-  Buf: array[0..511] of Byte;
-  RetLen: DWORD;
-  SidPtr: Cardinal;
-begin
-  Result := '';
-  if OpenProcessToken(GetCurrentProcess, RD_TOKEN_QUERY, Token) = 0 then
-    Exit;
-  try
-    RetLen := 0;
-    if (GetTokenInformation(Token, RD_TOKEN_USER, Buf[0], 512, RetLen) <> 0) and (RetLen >= 4) then
-    begin
-      SidPtr := Cardinal(Buf[0]) or (Cardinal(Buf[1]) shl 8) or (Cardinal(Buf[2]) shl 16) or (Cardinal(Buf[3]) shl 24);
-      Result := SidPtrToString(SidPtr);
-    end;
-  finally
-    CloseHandle(Token);
-  end;
-end;
-
 function OpenSafeHandle(const Path: string; DesiredAccess: DWORD; ExpectDir: Boolean): THandle;
 var
   Flags: DWORD;
@@ -424,7 +360,6 @@ begin
     Result := RD_INVALID_HANDLE_VALUE;
     Exit;
   end;
-  // 句柄级拦截重解析点与硬链接（nNumberOfLinks > 1），彻底阻断名称 TOCTOU 与硬链接劫持
   if (Info.dwFileAttributes and RD_FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
   begin
     CloseHandle(Result);
@@ -451,7 +386,6 @@ begin
   end;
 end;
 
-// 句柄级检查既有目录/文件是否已在受管理员保护信任边界内（Owner 为管理员主体且无非管理员写权限）
 function VerifyHandleAdminBoundary(Handle: THandle): Boolean;
 var
   OwnerSid, GroupSid, Dacl, Sacl, Sd: Cardinal;
@@ -500,66 +434,7 @@ begin
   end;
 end;
 
-// 静默升级且省略 /GUISID 时，从既有受保护 config 目录的安全 DACL 中提取唯一已授权的合法用户只读 SID
-function ExtractExistingValidGuiSid(const CfgDir: string): string;
-var
-  H: THandle;
-  OwnerSid, GroupSid, Dacl, Sacl, Sd: Cardinal;
-  AclInfo: TAclSizeInfo;
-  I: DWORD;
-  AcePtr: Cardinal;
-  Prefix: TAcePrefix;
-  AceSidStr, FoundSid: string;
-begin
-  Result := '';
-  if not DirExists(CfgDir) then
-    Exit;
-  H := OpenSafeHandle(CfgDir, RD_READ_CONTROL, True);
-  if H = RD_INVALID_HANDLE_VALUE then
-    Exit;
-  try
-    if not VerifyHandleAdminBoundary(H) then
-      Exit;
-    OwnerSid := 0; GroupSid := 0; Dacl := 0; Sacl := 0; Sd := 0;
-    if GetSecurityInfo(H, RD_SE_FILE_OBJECT, RD_OWNER_SECURITY_INFORMATION or RD_DACL_SECURITY_INFORMATION,
-       OwnerSid, GroupSid, Dacl, Sacl, Sd) <> RD_ERROR_SUCCESS then
-      Exit;
-    try
-      if (Dacl = 0) or (GetAclInformation(Dacl, AclInfo, SizeOf(AclInfo), RD_ACL_SIZE_INFORMATION) = 0) then
-        Exit;
-      FoundSid := '';
-      for I := 0 to AclInfo.AceCount - 1 do
-      begin
-        AcePtr := 0;
-        if (GetAce(Dacl, I, AcePtr) = 0) or (AcePtr = 0) then
-          Exit;
-        CopyAcePrefix(Prefix, AcePtr, SizeOf(Prefix));
-        if Prefix.AceType <> RD_ACCESS_ALLOWED_ACE_TYPE then
-          Exit;
-        AceSidStr := SidPtrToString(AcePtr + 8);
-        if IsAdminSidStr(AceSidStr) then
-          Continue;
-        if ((Prefix.Mask and RD_WRITE_OR_MODIFY_MASK) = 0) and IsVerifiedUserAccountSid(AceSidStr) then
-        begin
-          if (FoundSid <> '') and (CompareText(FoundSid, AceSidStr) <> 0) then
-            Exit;
-          FoundSid := AceSidStr;
-        end
-        else
-          Exit;
-      end;
-      Result := FoundSid;
-    finally
-      if Sd <> 0 then
-        LocalFree(Sd);
-    end;
-  finally
-    CloseHandle(H);
-  end;
-end;
-
-// 句柄级严格二进制核验：Owner 必为 BA、控制位必含 SE_DACL_PROTECTED、每条 ACE 按二进制 AceType/Mask/SID 精确白名单校验
-function VerifyHandleProtectedBinaryAcl(Handle: THandle; const ExtraReadSid: string; AllowUsersReadExec: Boolean): Boolean;
+function VerifyHandleProtectedBinaryAcl(Handle: THandle; AllowUsersReadExec: Boolean): Boolean;
 var
   OwnerSid, GroupSid, Dacl, Sacl, Sd: Cardinal;
   Control: Word;
@@ -611,11 +486,6 @@ begin
       begin
         if (Prefix.Mask and RD_WRITE_OR_MODIFY_MASK) = 0 then
           Allowed := True;
-      end
-      else if (ExtraReadSid <> '') and (CompareText(AceSidStr, ExtraReadSid) = 0) then
-      begin
-        if (Prefix.Mask and RD_WRITE_OR_MODIFY_MASK) = 0 then
-          Allowed := True;
       end;
       if not Allowed then
         Exit;
@@ -627,8 +497,7 @@ begin
   end;
 end;
 
-// 句柄级原子替换 Owner=BA + Protected DACL 并执行二进制 ACE 回读核验
-function ApplyAndVerifySddlOnHandle(Handle: THandle; const Sddl, ExtraReadSid: string; AllowUsersReadExec: Boolean): Boolean;
+function ApplyAndVerifySddlOnHandle(Handle: THandle; const Sddl: string; AllowUsersReadExec: Boolean): Boolean;
 var
   Sd, OwnerSid, Dacl, SdSize: Cardinal;
   DaclPresent, DaclDefaulted, OwnerDefaulted: Integer;
@@ -653,14 +522,13 @@ begin
     );
     if Status <> RD_ERROR_SUCCESS then
       Exit;
-    Result := VerifyHandleProtectedBinaryAcl(Handle, ExtraReadSid, AllowUsersReadExec);
+    Result := VerifyHandleProtectedBinaryAcl(Handle, AllowUsersReadExec);
   finally
     if Sd <> 0 then
       LocalFree(Sd);
   end;
 end;
 
-// 逐级检查从卷根到父目录的整条祖先链：零重解析点，且 Program Files 及以下已存在祖先均处于管理员独占边界
 function VerifyParentChainAdminSafe(const TargetDir: string): Boolean;
 var
   Cur, NextDir, DriveRoot: string;
@@ -694,11 +562,7 @@ begin
   Result := True;
 end;
 
-// 句柄级递归锁定目录树：
-// - `RequireExistingSafe=True` 时，先验证每个既有对象原本已在管理员保护边界内（拒绝原地接管不安全旧树）；
-// - `SkipSubdirName` 不为空时明确跳过该直接子目录（确保锁定 `{app}` 绝不触碰 `config` 子树！）；
-// - 先以 `FILE_LIST_DIRECTORY` 句柄确认可枚举，并检查 FindFirst 错误码绝不把权限错误误判为空目录。
-function LockTreeByHandle(const Dir, DirSddl, FileSddl, ExtraReadSid, SkipSubdirName: string; AllowUsersReadExec, RequireExistingSafe: Boolean): Boolean;
+function LockTreeByHandle(const Dir, DirSddl, FileSddl, SkipSubdirName: string; AllowUsersReadExec, RequireExistingSafe: Boolean): Boolean;
 var
   DirHandle, ChildHandle: THandle;
   FindRec: TFindRec;
@@ -712,7 +576,7 @@ begin
   try
     if RequireExistingSafe and (not VerifyHandleAdminBoundary(DirHandle)) then
       Exit;
-    if not ApplyAndVerifySddlOnHandle(DirHandle, DirSddl, ExtraReadSid, AllowUsersReadExec) then
+    if not ApplyAndVerifySddlOnHandle(DirHandle, DirSddl, AllowUsersReadExec) then
       Exit;
   finally
     CloseHandle(DirHandle);
@@ -731,7 +595,7 @@ begin
           FullChild := AddBackslash(Dir) + FindRec.Name;
           if (FindRec.Attributes and RD_FILE_ATTRIBUTE_DIRECTORY) <> 0 then
           begin
-            if not LockTreeByHandle(FullChild, DirSddl, FileSddl, ExtraReadSid, '', AllowUsersReadExec, RequireExistingSafe) then
+            if not LockTreeByHandle(FullChild, DirSddl, FileSddl, '', AllowUsersReadExec, RequireExistingSafe) then
               Exit;
           end
           else
@@ -742,7 +606,7 @@ begin
             try
               if RequireExistingSafe and (not VerifyHandleAdminBoundary(ChildHandle)) then
                 Exit;
-              if not ApplyAndVerifySddlOnHandle(ChildHandle, FileSddl, ExtraReadSid, AllowUsersReadExec) then
+              if not ApplyAndVerifySddlOnHandle(ChildHandle, FileSddl, AllowUsersReadExec) then
                 Exit;
             finally
               CloseHandle(ChildHandle);
@@ -798,89 +662,15 @@ begin
   end;
 end;
 
-function BuildConfigDirSddl(const GuiSid: string): string;
-begin
-  if GuiSid <> '' then
-    Result := 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GR;;;' + GuiSid + ')'
-  else
-    Result := 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)';
-end;
-
-function BuildConfigFileSddl(const GuiSid: string): string;
-begin
-  if GuiSid <> '' then
-    Result := 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;' + GuiSid + ')'
-  else
-    Result := 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)';
-end;
-
 function InitializeSetup: Boolean;
 begin
   SetupFailedExitCode := 0;
-  ParamGuiSid := Trim(ExpandConstant('{param:GUISID|}'));
-  ParamClearGuiSid := (Trim(ExpandConstant('{param:CLEARGUISID|0}')) = '1');
-  EffectiveGuiSid := '';
   Result := True;
 end;
 
 function GetCustomSetupExitCode: Integer;
 begin
   Result := SetupFailedExitCode;
-end;
-
-procedure InitializeWizard;
-var
-  DefaultSid, ExistingCfgDir: string;
-begin
-  ExistingCfgDir := NormalizeFullPath(ExpandConstant('{autopf}\RustDesk-P2P\config'));
-  if ParamClearGuiSid then
-    DefaultSid := ''
-  else if ParamGuiSid <> '' then
-    DefaultSid := ParamGuiSid
-  else
-  begin
-    DefaultSid := ExtractExistingValidGuiSid(ExistingCfgDir);
-    if (DefaultSid = '') and (not WizardSilent) then
-      DefaultSid := GetProcessTokenUserSid;
-  end;
-
-  P2pPage := CreateInputQueryPage(
-    wpSelectTasks,
-    '嵌入式 P2P 私有网络配置',
-    '填写您的自建服务器（VPS）锚点地址、私有密钥及授权读取配置的用户 SID',
-    '首次安装请填写【私有网络密钥】（至少 12 位，推荐 48 位）；覆盖升级若留空将保留原有配置。所有凭据将在独占锁死目录权限后安全写入。'
-  );
-  P2pPage.Add('自建锚点地址（格式如 tcp://your-vps-ip:21119）：', False);
-  P2pPage.Add('私有网络名称（须与 VPS 端 anchor.toml 一致）：', False);
-  P2pPage.Add('私有网络密钥（至少 12 位；留空则暂不启用或保留旧配置）：', True);
-  P2pPage.Add('授权读取配置的 GUI 用户 SID（默认已自动填当前用户；留空则仅限 SYSTEM+管理员）：', False);
-
-  P2pPage.Values[0] := '';
-  P2pPage.Values[1] := '';
-  P2pPage.Values[2] := '';
-  P2pPage.Values[3] := DefaultSid;
-end;
-
-function NextButtonClick(CurPageID: Integer): Boolean;
-var
-  SecretVal, SidVal: string;
-begin
-  Result := True;
-  if CurPageID = P2pPage.ID then
-  begin
-    SecretVal := Trim(P2pPage.Values[2]);
-    SidVal := Trim(P2pPage.Values[3]);
-    if (SecretVal <> '') and (Length(SecretVal) < 12) then
-    begin
-      MsgBox('私有网络密钥长度不能少于 12 个字符（如暂不配置请直接留空）。', mbError, MB_OK);
-      Result := False;
-    end
-    else if (SidVal <> '') and (not IsVerifiedUserAccountSid(SidVal)) then
-    begin
-      MsgBox('填写的用户 SID 无法验证为有效的 Windows 普通/域用户账户（SidTypeUser）。', mbError, MB_OK);
-      Result := False;
-    end;
-  end;
 end;
 
 function ExtractExePathFromImagePath(const RawImagePath: string): string;
@@ -938,21 +728,117 @@ begin
   end;
 end;
 
-procedure StopRustDeskServiceAndWait(const MaxWaitMs: Integer);
+function QueryRustDeskServiceState(var Exists: Boolean; var CurrentState: DWORD): Boolean;
+var
+  Scm, Svc: THandle;
+  Status: TServiceStatus;
+  LastErr: Longint;
+begin
+  Result := False;
+  Exists := False;
+  CurrentState := 0;
+  Scm := OpenSCManagerW(0, 0, RD_SC_MANAGER_CONNECT);
+  if Scm = 0 then
+    Exit;
+  try
+    Svc := OpenServiceW(Scm, 'RustDesk', RD_SERVICE_QUERY_STATUS);
+    if Svc = 0 then
+    begin
+      LastErr := DLLGetLastError;
+      if LastErr = RD_ERROR_SERVICE_DOES_NOT_EXIST then
+      begin
+        Exists := False;
+        CurrentState := 0;
+        Result := True;
+      end;
+      Exit;
+    end;
+    try
+      Exists := True;
+      if QueryServiceStatus(Svc, Status) <> 0 then
+      begin
+        CurrentState := Status.dwCurrentState;
+        Result := True;
+      end;
+    finally
+      CloseServiceHandle(Svc);
+    end;
+  finally
+    CloseServiceHandle(Scm);
+  end;
+end;
+
+function StopRustDeskServiceAndWait(const MaxWaitMs: Integer): Boolean;
 var
   ResultCode, Waited: Integer;
   ScPath: string;
+  Exists: Boolean;
+  CurrentState: DWORD;
 begin
+  Result := True;
+  if QueryRustDeskServiceState(Exists, CurrentState) then
+  begin
+    if (not Exists) or (CurrentState = RD_SERVICE_STOPPED) then
+      Exit;
+  end;
+
   ScPath := ExpandConstant('{sys}\sc.exe');
   Exec(ScPath, 'stop RustDesk', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Waited := 0;
   while Waited < MaxWaitMs do
   begin
-    Sleep(300);
-    Waited := Waited + 300;
-    if Waited >= 1800 then
-      Break;
+    if QueryRustDeskServiceState(Exists, CurrentState) then
+    begin
+      if (not Exists) or (CurrentState = RD_SERVICE_STOPPED) then
+      begin
+        Result := True;
+        Exit;
+      end;
+    end;
+    Sleep(200);
+    Waited := Waited + 200;
   end;
+  Result := QueryRustDeskServiceState(Exists, CurrentState) and ((not Exists) or (CurrentState = RD_SERVICE_STOPPED));
+end;
+
+function WaitRustDeskServiceDeleted(const MaxWaitMs: Integer): Boolean;
+var
+  Waited: Integer;
+  Exists: Boolean;
+  CurrentState: DWORD;
+begin
+  Waited := 0;
+  while Waited < MaxWaitMs do
+  begin
+    if QueryRustDeskServiceState(Exists, CurrentState) and (not Exists) then
+    begin
+      Result := True;
+      Exit;
+    end;
+    Sleep(200);
+    Waited := Waited + 200;
+  end;
+  Result := QueryRustDeskServiceState(Exists, CurrentState) and (not Exists);
+end;
+
+function WaitRustDeskServiceRunning(const MaxWaitMs: Integer): Boolean;
+var
+  Waited: Integer;
+  Exists: Boolean;
+  CurrentState: DWORD;
+begin
+  Waited := 0;
+  while Waited < MaxWaitMs do
+  begin
+    if QueryRustDeskServiceState(Exists, CurrentState) and Exists and (CurrentState = RD_SERVICE_RUNNING) then
+    begin
+      Result := True;
+      Exit;
+    end;
+    Sleep(200);
+    Waited := Waited + 200;
+  end;
+  Result := QueryRustDeskServiceState(Exists, CurrentState) and Exists and (CurrentState = RD_SERVICE_RUNNING);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): string;
@@ -996,34 +882,14 @@ begin
       Result := '目标目录非空且不属于 RustDesk P2P 增强版，已拒绝覆盖：' + TargetDir;
       Exit;
     end;
-    // 覆盖升级时若旧服务指向本安装目录，先平滑停止服务避免 DLL/EXE 文件占用
     if IsServiceOwnedByDir(TargetDir) then
-      StopRustDeskServiceAndWait(6000);
-  end;
-
-  // 明确解析 GUI 授权策略：/CLEARGUISID=1 清除，/GUISID= 设置并验账户类型，静默省略则保留既有已验证授权
-  if ParamClearGuiSid then
-    EffectiveGuiSid := ''
-  else if ParamGuiSid <> '' then
-  begin
-    if not IsVerifiedUserAccountSid(ParamGuiSid) then
     begin
-      Result := '命令行参数 /GUISID 无效或不是合法用户账户 SID：' + ParamGuiSid;
-      Exit;
+      if not StopRustDeskServiceAndWait(10000) then
+      begin
+        Result := '停止正在运行的既有 RustDesk 系统服务超时，请先关闭占用该服务的进程或服务管理器后重试。';
+        Exit;
+      end;
     end;
-    EffectiveGuiSid := UpperCase(ParamGuiSid);
-  end
-  else if WizardSilent then
-    EffectiveGuiSid := ExtractExistingValidGuiSid(CfgDir)
-  else if P2pPage <> nil then
-  begin
-    EffectiveGuiSid := Trim(P2pPage.Values[3]);
-    if (EffectiveGuiSid <> '') and (not IsVerifiedUserAccountSid(EffectiveGuiSid)) then
-    begin
-      Result := '向导中填写的 GUI SID 无效或不是合法用户账户 SID：' + EffectiveGuiSid;
-      Exit;
-    end;
-    EffectiveGuiSid := UpperCase(EffectiveGuiSid);
   end;
 
   if not ForceDirectories(TargetDir) then
@@ -1032,42 +898,31 @@ begin
     Exit;
   end;
 
-  // 第一步：锁定 `{app}` 时显式跳过 `config` 子目录，彻底杜绝将 `BU:GRGX` 短暂施加到已有密钥文件！
+  // 第一步：锁定 `{app}` 时显式跳过 `config` 子目录，绝不向 `config` 短暂开放 `Users (BU)` 权限
   AppDirSddl := 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)';
   AppFileSddl := 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;BU)';
-  if not LockTreeByHandle(TargetDir, AppDirSddl, AppFileSddl, '', 'config', True, TargetExisted) then
+  if not LockTreeByHandle(TargetDir, AppDirSddl, AppFileSddl, 'config', True, TargetExisted) then
   begin
     Result := '既有安装目录树未通过句柄级安全/硬链接/ACL 核验或加锁失败：' + TargetDir;
     Exit;
   end;
 
-  // 第二步：独立创建并锁定 `config` 子树（永远只套用私有策略，绝不经过 `BU` 宽松窗口）
+  // 第二步：V2 架构下 `config` 子树严格仅限 SYSTEM + Administrators 访问（GUI 走双向认证 Named Pipe）
   if not ForceDirectories(CfgDir) then
   begin
     Result := '创建配置目录失败：' + CfgDir;
     Exit;
   end;
-  CfgDirSddl := BuildConfigDirSddl(EffectiveGuiSid);
-  CfgFileSddl := BuildConfigFileSddl(EffectiveGuiSid);
-  if not LockTreeByHandle(CfgDir, CfgDirSddl, CfgFileSddl, EffectiveGuiSid, '', False, CfgExisted) then
+  CfgDirSddl := 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)';
+  CfgFileSddl := 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)';
+  if not LockTreeByHandle(CfgDir, CfgDirSddl, CfgFileSddl, '', False, CfgExisted) then
   begin
     Result := '既有配置子树未通过句柄级安全/硬链接/ACL 核验或加锁失败：' + CfgDir;
     Exit;
   end;
 end;
 
-function JsonEscape(const S: string): string;
-var
-  R: string;
-begin
-  R := S;
-  StringChangeEx(R, '\', '\\', True);
-  StringChangeEx(R, '"', '\"', True);
-  Result := R;
-end;
-
-// 真正零明文暴露窗口的独占创建 + 句柄级加锁验证 + 写入刷盘 + 单次原子替换
-function AtomicWriteProtectedUtf8(const TargetPath, FileSddl, ExtraReadSid: string; AllowUsersReadExec: Boolean; const Utf8Text: string): Boolean;
+function AtomicWriteProtectedUtf8(const TargetPath, FileSddl: string; AllowUsersReadExec: Boolean; const Utf8Text: string): Boolean;
 var
   DirPath, TmpPath: string;
   H, TargetH: THandle;
@@ -1087,7 +942,6 @@ begin
   TmpPath := AddBackslash(DirPath) + ExtractFileName(TargetPath) + '.tmp.' +
              IntToStr(GetCurrentProcessId) + '.' + IntToStr(GetTickCount);
 
-  // CREATE_NEW + dwShareMode=0 + FILE_FLAG_OPEN_REPARSE_POINT 独占创建 0 字节文件
   H := CreateFileW(
     TmpPath,
     RD_GENERIC_WRITE or RD_READ_CONTROL or RD_WRITE_DAC or RD_WRITE_OWNER,
@@ -1100,36 +954,30 @@ begin
   if H = RD_INVALID_HANDLE_VALUE then
     Exit;
 
-  try
-    // 先在 0 字节句柄上锁死并二进制验证 Protected DACL，确认安全后才写入凭据明文
-    if not ApplyAndVerifySddlOnHandle(H, FileSddl, ExtraReadSid, AllowUsersReadExec) then
-    begin
-      CloseHandle(H);
-      DeleteFile(TmpPath);
-      Exit;
-    end;
+  if not ApplyAndVerifySddlOnHandle(H, FileSddl, AllowUsersReadExec) then
+  begin
+    CloseHandle(H);
+    DeleteFile(TmpPath);
+    Exit;
+  end;
 
-    Utf8Bytes := Utf8Encode(Utf8Text);
-    BytesToWrite := Length(Utf8Bytes);
-    BytesWritten := 0;
-    if (BytesToWrite > 0) and ((WriteFile(H, Utf8Bytes, BytesToWrite, BytesWritten, 0) = 0) or (BytesWritten <> BytesToWrite)) then
-    begin
-      CloseHandle(H);
-      DeleteFile(TmpPath);
-      Exit;
-    end;
-    if FlushFileBuffers(H) = 0 then
-    begin
-      CloseHandle(H);
-      DeleteFile(TmpPath);
-      Exit;
-    end;
-  finally
-    // 注意上方早退分支已关闭句柄，仅在未关闭时关闭
+  Utf8Bytes := Utf8Encode(Utf8Text);
+  BytesToWrite := Length(Utf8Bytes);
+  BytesWritten := 0;
+  if (BytesToWrite > 0) and ((WriteFile(H, Utf8Bytes, BytesToWrite, BytesWritten, 0) = 0) or (BytesWritten <> BytesToWrite)) then
+  begin
+    CloseHandle(H);
+    DeleteFile(TmpPath);
+    Exit;
+  end;
+  if FlushFileBuffers(H) = 0 then
+  begin
+    CloseHandle(H);
+    DeleteFile(TmpPath);
+    Exit;
   end;
   CloseHandle(H);
 
-  // 单次同卷原子替换：绝不预先删除旧文件，失败时原配置完好无损
   if MoveFileExW(TmpPath, TargetPath, RD_MOVEFILE_REPLACE_EXISTING or RD_MOVEFILE_WRITE_THROUGH) = 0 then
   begin
     DeleteFile(TmpPath);
@@ -1147,12 +995,11 @@ begin
   DstPath := AddBackslash(DstDir) + FileName;
   if FileExists(DstPath) or (not FileExists(SrcPath)) then
     Exit;
-  // 校验源文件非重解析点且无多硬链接，防止符号链接跟随读取任意敏感文件
   H := OpenSafeHandle(SrcPath, RD_READ_CONTROL, False);
   if H = RD_INVALID_HANDLE_VALUE then
     Exit;
   CloseHandle(H);
-  FileCopy(SrcPath, DstPath, True);
+  CopyFile(SrcPath, DstPath, True);
 end;
 
 procedure MigrateUserConfigToServiceIfMissing;
@@ -1182,6 +1029,8 @@ procedure RegisterRustDeskSystemService(const AppDir: string);
 var
   OtherExe, ExePath, CleanDir, ScPath, NetshPath: string;
   ResultCode: Integer;
+  Exists: Boolean;
+  CurrentState: DWORD;
 begin
   CleanDir := RemoveBackslashUnlessRoot(NormalizeFullPath(AppDir));
   ExePath := AddBackslash(CleanDir) + '{#MyAppExeName}';
@@ -1198,36 +1047,64 @@ begin
       Exit;
   end;
 
-  // 1. 写入 RustDesk 1.5.3 优先识别的安装状态键（不覆盖官方 Uninstall 键），消除“未安装/低版本”提示
   RegWriteStringValue(HKLM64, 'SOFTWARE\RustDesk\InstallState\RustDesk', 'InstallLocation', CleanDir);
   RegWriteStringValue(HKLM64, 'SOFTWARE\RustDesk\InstallState\RustDesk', 'BuildDate', '{#MyBuildDate}');
   RegWriteStringValue(HKLM64, 'SOFTWARE\RustDesk\InstallState\RustDesk', 'DisplayVersion', '{#MyAppVersion}');
   RegWriteStringValue(HKLM64, 'SOFTWARE\RustDesk\InstallState\RustDesk', 'Version', '1.5.3');
   RegWriteStringValue(HKLM64, 'SOFTWARE\RustDesk\InstallState\RustDesk', 'ManagedBy', 'rustdesk-p2p');
 
-  // 2. 允许远控发送 Ctrl+Alt+Del (SAS)
   RegWriteDWordValue(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System', 'SoftwareSASGeneration', 1);
 
-  // 3. 若服务配置尚不存在，安全继承当前用户既有 RustDesk ID 与自建服务器设置
   MigrateUserConfigToServiceIfMissing;
 
-  // 4. 停止旧/残留同名服务并注册、启动指向当前增强版的 SYSTEM 系统服务
   ScPath := ExpandConstant('{sys}\sc.exe');
-  StopRustDeskServiceAndWait(4000);
-  Exec(ScPath, 'delete RustDesk', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(500);
-  Exec(
+  if not StopRustDeskServiceAndWait(10000) then
+  begin
+    SetupFailedExitCode := 1603;
+    if not WizardSilent then
+      MsgBox('停止原有 RustDesk 系统服务超时，无法完成服务覆盖安装。请关闭占用服务的进程后重试。', mbError, MB_OK);
+    Exit;
+  end;
+
+  if (not QueryRustDeskServiceState(Exists, CurrentState)) or Exists then
+  begin
+    Exec(ScPath, 'delete RustDesk', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if not WaitRustDeskServiceDeleted(8000) then
+    begin
+      SetupFailedExitCode := 1603;
+      if not WizardSilent then
+        MsgBox('原有 RustDesk 服务尚未完全注销（可能被服务管理器窗口占用），请关闭 services.msc 后重试。', mbError, MB_OK);
+      Exit;
+    end;
+  end;
+
+  if (not Exec(
     ScPath,
     'create RustDesk binPath= "\"' + ExePath + '\" --service" start= auto DisplayName= "RustDesk Service"',
     '',
     SW_HIDE,
     ewWaitUntilTerminated,
     ResultCode
-  );
-  Exec(ScPath, 'failure RustDesk reset= 86400 actions= restart/5000/restart/5000/restart/5000', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ScPath, 'start RustDesk', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  )) or (ResultCode <> 0) then
+  begin
+    SetupFailedExitCode := 1603;
+    if not WizardSilent then
+      MsgBox('注册 RustDesk 系统服务失败（sc create 返回码：' + IntToStr(ResultCode) + '）。', mbError, MB_OK);
+    Exit;
+  end;
 
-  // 5. 配置 Windows 防火墙放行规则
+  Exec(ScPath, 'failure RustDesk reset= 86400 actions= restart/5000/restart/5000/restart/5000', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+  if (not Exec(ScPath, 'start RustDesk', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or
+     ((ResultCode <> 0) and (ResultCode <> 1056)) or
+     (not WaitRustDeskServiceRunning(10000)) then
+  begin
+    SetupFailedExitCode := 1603;
+    if not WizardSilent then
+      MsgBox('启动 RustDesk 系统服务失败（sc start 返回码：' + IntToStr(ResultCode) + '）。', mbError, MB_OK);
+    Exit;
+  end;
+
   NetshPath := ExpandConstant('{sys}\netsh.exe');
   Exec(NetshPath, 'advfirewall firewall delete rule name="RustDesk Service"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(NetshPath, 'advfirewall firewall add rule name="RustDesk Service" dir=in action=allow program="' + ExePath + '" enable=yes', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -1236,75 +1113,57 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  Anchor, NetName, NetSecret, CfgDir, CfgPath, MarkerPath, AppFileSddl, CfgFileSddl, JsonText: string;
-  ConfigOk: Boolean;
+  MarkerPath, AppFileSddl: string;
 begin
   if CurStep = ssPostInstall then
   begin
-    ConfigOk := True;
-    CfgDir := ExpandConstant('{app}\config');
-    Anchor := Trim(P2pPage.Values[0]);
-    NetName := Trim(P2pPage.Values[1]);
-    NetSecret := Trim(P2pPage.Values[2]);
-
-    if (Anchor <> '') and (NetName <> '') and (Length(NetSecret) >= 12) then
+    MarkerPath := ExpandConstant('{app}\{#ProductMarker}');
+    AppFileSddl := 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;BU)';
+    if not AtomicWriteProtectedUtf8(MarkerPath, AppFileSddl, True, 'product=rustdesk-p2p-app' + #13#10) then
     begin
-      CfgPath := AddBackslash(CfgDir) + 'p2p_config.json';
-      CfgFileSddl := BuildConfigFileSddl(EffectiveGuiSid);
-      JsonText := '{' + #13#10 +
-                  '  "anchor": "' + JsonEscape(Anchor) + '",' + #13#10 +
-                  '  "network_name": "' + JsonEscape(NetName) + '",' + #13#10 +
-                  '  "network_secret": "' + JsonEscape(NetSecret) + '"' + #13#10 +
-                  '}' + #13#10;
-
-      if not AtomicWriteProtectedUtf8(CfgPath, CfgFileSddl, EffectiveGuiSid, False, JsonText) then
-      begin
-        ConfigOk := False;
-        SetupFailedExitCode := 1603;
-        if not WizardSilent then
-          MsgBox('独占写入并原子替换配置文件失败（已保留原有配置）：' + CfgPath, mbError, MB_OK);
-      end;
-    end;
-
-    if ConfigOk then
+      SetupFailedExitCode := 1603;
+      if not WizardSilent then
+        MsgBox('写入产品归属标记文件失败：' + MarkerPath, mbError, MB_OK);
+    end
+    else if WizardIsTaskSelected('installservice') then
     begin
-      MarkerPath := ExpandConstant('{app}\{#ProductMarker}');
-      AppFileSddl := 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;BU)';
-      if not AtomicWriteProtectedUtf8(MarkerPath, AppFileSddl, '', True, 'product=rustdesk-p2p-app' + #13#10) then
-      begin
-        SetupFailedExitCode := 1603;
-        if not WizardSilent then
-          MsgBox('写入产品归属标记文件失败：' + MarkerPath, mbError, MB_OK);
-      end
-      else if WizardIsTaskSelected('installservice') then
-      begin
-        RegisterRustDeskSystemService(ExpandConstant('{app}'));
-      end;
+      RegisterRustDeskSystemService(ExpandConstant('{app}'));
     end;
   end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  AppDir, CleanDir, RegLoc, ScPath, NetshPath: string;
+  AppDir, CleanDir, RegLoc, ScPath, NetshPath, ErrMsg: string;
   ResultCode: Integer;
+  StopOk, DeleteOk: Boolean;
 begin
   if CurUninstallStep = usUninstall then
   begin
     AppDir := ExpandConstant('{app}');
     CleanDir := RemoveBackslashUnlessRoot(NormalizeFullPath(AppDir));
 
-    // 仅当系统服务确实指向本安装目录时才停止并删除，绝不误删用户独立安装的其他官方版本
     if IsServiceOwnedByDir(CleanDir) then
     begin
       ScPath := ExpandConstant('{sys}\sc.exe');
       NetshPath := ExpandConstant('{sys}\netsh.exe');
-      StopRustDeskServiceAndWait(5000);
-      Exec(ScPath, 'delete RustDesk', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      StopOk := StopRustDeskServiceAndWait(10000);
+      DeleteOk := StopOk and
+                  Exec(ScPath, 'delete RustDesk', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and
+                  ((ResultCode = 0) or (ResultCode = RD_ERROR_SERVICE_DOES_NOT_EXIST)) and
+                  WaitRustDeskServiceDeleted(8000);
+      if (not StopOk) or (not DeleteOk) then
+      begin
+        // 服务停止或注销失败时严禁删除防火墙规则与 InstallState 注册表，保留服务归属并中止卸载（静默卸载亦返回非零失败码）
+        ErrMsg := '卸载时未能完全停止或注销 RustDesk 系统服务（可能被服务管理器窗口或其他进程占用），已保留安装归属并中止卸载。请关闭占用进程或重启系统后重试。';
+        Log(ErrMsg);
+        if not UninstallSilent then
+          MsgBox(ErrMsg, mbError, MB_OK);
+        RaiseException(ErrMsg);
+      end;
       Exec(NetshPath, 'advfirewall firewall delete rule name="RustDesk Service"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     end;
 
-    // 仅当 InstallState 指向本安装目录时才清理
     if RegQueryStringValue(HKLM64, 'SOFTWARE\RustDesk\InstallState\RustDesk', 'InstallLocation', RegLoc) then
     begin
       if CompareText(RemoveBackslashUnlessRoot(NormalizeFullPath(RegLoc)), CleanDir) = 0 then

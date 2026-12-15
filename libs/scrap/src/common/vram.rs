@@ -68,6 +68,7 @@ impl EncoderApi for VRamEncoder {
                     config.quality,
                 );
                 let gop = config.keyframe_interval.unwrap_or(MAX_GOP as _) as i32;
+                let target_fps = crate::codec::target_encode_fps().clamp(30, 60) as i32;
                 let ctx = EncodeContext {
                     f: config.feature.clone(),
                     d: DynamicContext {
@@ -75,7 +76,7 @@ impl EncoderApi for VRamEncoder {
                         width: config.width as _,
                         height: config.height as _,
                         kbitrate: bitrate as _,
-                        framerate: 30,
+                        framerate: target_fps,
                         gop,
                     },
                 };
@@ -164,11 +165,13 @@ impl EncoderApi for VRamEncoder {
     }
 
     fn set_quality(&mut self, ratio: f32) -> ResultType<()> {
-        let bitrate = Self::bitrate(
-            self.ctx.f.data_format,
+        let configured_fps = self.ctx.d.framerate.max(30) as u32;
+        let bitrate = crate::hwcodec::HwRamEncoder::calc_bitrate_with_configured_fps(
             self.ctx.d.width as _,
             self.ctx.d.height as _,
             ratio,
+            self.ctx.f.data_format == DataFormat::H264,
+            configured_fps,
         );
         if bitrate > 0 {
             if self.encoder.set_bitrate((bitrate) as _).is_ok() {

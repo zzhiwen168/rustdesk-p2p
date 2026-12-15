@@ -11,13 +11,13 @@
 //! 5. 引擎级并发配额统一约束所有一次性与常驻隧道；`Runtime` 析构在异步线程中自动转交独立同步线程释放。
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt,
     future::Future,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc::RecvTimeoutError,
     },
     time::{Duration, Instant},
@@ -36,15 +36,18 @@ use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
-    io::copy_bidirectional,
+    io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf, copy_bidirectional_with_sizes},
     net::{TcpListener, TcpStream},
     runtime::{Builder, Handle, Runtime},
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
 };
 use uuid::Uuid;
 
-use crate::physical_nic::{PhysicalNicInfo, PhysicalNicProtector};
+use crate::physical_nic::{
+    EgressPolicy, PhysicalNicInfo, PhysicalNicProtector, detect_local_proxy_tun_name,
+    extract_ipv4_probe_targets, resolve_anchor_uris_for_egress,
+};
 
 /// P2P 虚拟网络内 RustDesk 服务监听的固定逻辑端口
 pub const VIRTUAL_RUSTDESK_PORT: u16 = 21118;
@@ -63,16 +66,40 @@ const HOST_IDLE: u8 = 0;
 const HOST_BINDING: u8 = 1;
 const HOST_READY: u8 = 2;
 
-/// 默认直连公网 IP 的 STUN 列表（避开 Clash Fake-IP DNS 污染）
+const DEFAULT_DATAPLANE_TCP_BUFFER_BYTES: usize = 1024 * 1024;
+const MIN_DATAPLANE_TCP_BUFFER_BYTES: usize = 128 * 1024;
+const MAX_DATAPLANE_TCP_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_COPY_BUFFER_BYTES: usize = 128 * 1024;
+const MIN_COPY_BUFFER_BYTES: usize = 16 * 1024;
+const MAX_COPY_BUFFER_BYTES: usize = 512 * 1024;
+const DEFAULT_MULTI_THREAD_COUNT: u32 = 4;
+
+/// 默认多区域直连公网 IP STUN 列表（覆盖亚太/国内与欧美国际节点，避开代理 Fake-IP DNS 污染）
 pub const DEFAULT_DIRECT_STUN_SERVERS: &[&str] = &[
+    "162.159.207.0:3478",
+    "74.125.250.129:19302",
     "111.206.174.3:3478",
     "106.12.71.140:3478",
     "120.132.47.26:3478",
-    "211.159.178.231:8489",
-    "162.159.207.0:3478",
 ];
 
-/// P2P 引擎启动配置（手动脱敏 Debug，严禁泄漏密钥）
+fn default_protocol_udp() -> String {
+    "udp".to_owned()
+}
+
+fn default_dataplane_tcp_buffer_bytes() -> usize {
+    DEFAULT_DATAPLANE_TCP_BUFFER_BYTES
+}
+
+fn default_copy_buffer_bytes() -> usize {
+    DEFAULT_COPY_BUFFER_BYTES
+}
+
+fn default_multi_thread_count() -> u32 {
+    DEFAULT_MULTI_THREAD_COUNT
+}
+
+/// P2P 引擎启动配置（手动脱敏 Debug，严禁泄漏密钥；向后兼容旧版 JSON 字段）
 #[derive(Clone, Serialize, Deserialize)]
 pub struct P2pConfig {
     pub local_id: String,
@@ -81,14 +108,60 @@ pub struct P2pConfig {
     pub network_secret: String,
     #[serde(default)]
     pub preferred_physical_nic: Option<String>,
-    #[serde(default = "default_true")]
+    /// V2 普适三态出口策略（未显式设置时：若旧字段 `bypass_tun_proxy=true` 则映射为 `BypassLocalProxyTun`，否则默认 `SystemDefault`）
+    #[serde(default)]
+    pub egress_policy: Option<EgressPolicy>,
+    /// 兼容旧版配置字段（默认 false，仅在未指定 `egress_policy` 时生效）
+    #[serde(default)]
     pub bypass_tun_proxy: bool,
     #[serde(default)]
     pub enable_kcp_proxy: bool,
     #[serde(default)]
     pub enable_quic_proxy: bool,
+    /// 底层默认隧道协议（默认 `"udp"` 以避免 TCP-over-TCP 熔断，锚点与直连均可自动保底 TCP）
+    #[serde(default = "default_protocol_udp")]
+    pub default_protocol: String,
+    /// 实验性 UDP Reed-Solomon 前向纠错（默认 false；仅在非拥塞随机无线丢包链路下由用户显式开启）
+    #[serde(default)]
+    pub enable_udp_fec: bool,
+    /// `SmoltcpPlane` 单流 TCP 收发窗口大小（字节，默认 1 MiB，支持 128 KiB ~ 4 MiB）
+    #[serde(default = "default_dataplane_tcp_buffer_bytes")]
+    pub dataplane_tcp_buffer_bytes: usize,
+    /// 流转发读写拷贝块大小（字节，默认 128 KiB，支持 16 KiB ~ 512 KiB）
+    #[serde(default = "default_copy_buffer_bytes")]
+    pub copy_buffer_bytes: usize,
+    /// EasyTier 内部多线程工作数（默认 4，范围 1..=8）
+    #[serde(default = "default_multi_thread_count")]
+    pub multi_thread_count: u32,
     #[serde(default)]
     pub stun_servers: Vec<String>,
+}
+
+impl P2pConfig {
+    /// 解析生效的三态出口策略（显式 `egress_policy` 优先，其次兼容旧版 `bypass_tun_proxy`）
+    pub fn effective_egress_policy(&self) -> EgressPolicy {
+        if let Some(policy) = self.egress_policy {
+            policy
+        } else if self.bypass_tun_proxy {
+            EgressPolicy::BypassLocalProxyTun
+        } else {
+            EgressPolicy::SystemDefault
+        }
+    }
+
+    pub fn effective_dataplane_tcp_buffer_bytes(&self) -> usize {
+        self.dataplane_tcp_buffer_bytes
+            .clamp(MIN_DATAPLANE_TCP_BUFFER_BYTES, MAX_DATAPLANE_TCP_BUFFER_BYTES)
+    }
+
+    pub fn effective_copy_buffer_bytes(&self) -> usize {
+        self.copy_buffer_bytes
+            .clamp(MIN_COPY_BUFFER_BYTES, MAX_COPY_BUFFER_BYTES)
+    }
+
+    pub fn effective_multi_thread_count(&self) -> u32 {
+        self.multi_thread_count.clamp(1, 8)
+    }
 }
 
 impl fmt::Debug for P2pConfig {
@@ -99,16 +172,20 @@ impl fmt::Debug for P2pConfig {
             .field("network_name", &self.network_name)
             .field("network_secret", &"[REDACTED]")
             .field("preferred_physical_nic", &self.preferred_physical_nic)
-            .field("bypass_tun_proxy", &self.bypass_tun_proxy)
+            .field("egress_policy", &self.effective_egress_policy())
+            .field("default_protocol", &self.default_protocol)
+            .field("enable_udp_fec", &self.enable_udp_fec)
+            .field(
+                "dataplane_tcp_buffer_bytes",
+                &self.effective_dataplane_tcp_buffer_bytes(),
+            )
+            .field("copy_buffer_bytes", &self.effective_copy_buffer_bytes())
+            .field("multi_thread_count", &self.effective_multi_thread_count())
             .field("enable_kcp_proxy", &self.enable_kcp_proxy)
             .field("enable_quic_proxy", &self.enable_quic_proxy)
             .field("stun_servers", &self.stun_servers)
             .finish()
     }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,6 +207,11 @@ pub struct EngineStatus {
     pub running: bool,
     pub local_id: String,
     pub local_virtual_ip: String,
+    pub egress_policy: String,
+    pub proxy_tun_detected: Option<String>,
+    pub default_protocol: String,
+    pub enable_udp_fec: bool,
+    pub dataplane_tcp_buffer_bytes: usize,
     pub physical_nic: Option<PhysicalNicInfo>,
     pub nic_degraded: bool,
     pub udp_nat_type: String,
@@ -337,6 +419,68 @@ async fn verify_unique_peer_route_async(
     Ok(())
 }
 
+/// 零回环数据平面流注册表：供认证命名管道或同进程直连直接读写 `DataPlaneTcpStream`，彻底消除 `127.0.0.1` 裸端口暴露。
+struct ActiveDirectStream {
+    reader: Arc<tokio::sync::Mutex<ReadHalf<easytier_core::gateway::DataPlaneTcpStream>>>,
+    writer: Arc<tokio::sync::Mutex<WriteHalf<easytier_core::gateway::DataPlaneTcpStream>>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+struct StreamRegistry {
+    accepting: bool,
+    next_id: AtomicU64,
+    streams: HashMap<u64, Arc<ActiveDirectStream>>,
+}
+
+impl StreamRegistry {
+    fn new() -> Self {
+        Self {
+            accepting: true,
+            next_id: AtomicU64::new(1),
+            streams: HashMap::new(),
+        }
+    }
+
+    fn insert(
+        &mut self,
+        stream: easytier_core::gateway::DataPlaneTcpStream,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<u64> {
+        if !self.accepting {
+            return Err(anyhow!("P2P 引擎正在停止，拒绝登记新数据流"));
+        }
+        let (r, w) = tokio::io::split(stream);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.streams.insert(
+            id,
+            Arc::new(ActiveDirectStream {
+                reader: Arc::new(tokio::sync::Mutex::new(r)),
+                writer: Arc::new(tokio::sync::Mutex::new(w)),
+                _permit: permit,
+            }),
+        );
+        Ok(id)
+    }
+
+    fn get(&self, id: u64) -> Option<Arc<ActiveDirectStream>> {
+        if !self.accepting {
+            return None;
+        }
+        self.streams.get(&id).cloned()
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Arc<ActiveDirectStream>> {
+        self.streams.remove(&id)
+    }
+
+    fn close_all(&mut self) -> usize {
+        self.accepting = false;
+        let count = self.streams.len();
+        self.streams.clear();
+        count
+    }
+}
+
 /// 嵌入式 P2P 引擎运行时句柄
 pub struct P2pEngine {
     runtime: Mutex<Option<Runtime>>,
@@ -345,6 +489,9 @@ pub struct P2pEngine {
     process_management: NativeProcessManagement,
     protector: Option<Arc<PhysicalNicProtector>>,
     config: P2pConfig,
+    egress_policy: EgressPolicy,
+    copy_buffer_bytes: usize,
+    dataplane_tcp_buffer_bytes: usize,
     instance_name: String,
     instance_id: Uuid,
     running: Arc<AtomicBool>,
@@ -355,6 +502,7 @@ pub struct P2pEngine {
     host_bridge_target: Mutex<Option<HostBridgeTarget>>,
     host_bridge_cv: (Mutex<()>, Condvar),
     task_registry: Arc<Mutex<TaskRegistry>>,
+    stream_registry: Arc<Mutex<StreamRegistry>>,
     client_tunnel_quota: Arc<Semaphore>,
     persistent_listener_quota: Arc<Semaphore>,
     local_virtual_ip: Ipv4Addr,
@@ -433,8 +581,22 @@ impl P2pEngine {
             ));
         }
 
-        let protector = if config.bypass_tun_proxy {
-            let p = PhysicalNicProtector::new(config.preferred_physical_nic.clone());
+        let default_proto = config.default_protocol.trim().to_ascii_lowercase();
+        if default_proto != "udp" && default_proto != "tcp" {
+            return Err(anyhow!(
+                "不支持的 default_protocol: {}（仅允许 udp 或 tcp）",
+                config.default_protocol
+            ));
+        }
+
+        let egress_policy = config.effective_egress_policy();
+        let probe_targets = extract_ipv4_probe_targets(&config.anchor_peers);
+        let protector = if egress_policy.requires_physical_binding() {
+            let p = PhysicalNicProtector::new_with_policy(
+                egress_policy,
+                config.preferred_physical_nic.clone(),
+                probe_targets,
+            );
             set_native_socket_protector(Some(p.clone()));
             Some(p)
         } else {
@@ -442,8 +604,26 @@ impl P2pEngine {
             None
         };
 
+        let initial_nic = protector.as_ref().and_then(|p| p.current_info());
+        // 同出口 DNS 解析与防 Fake-IP 校验：若启用了物理网卡绕行但找不到可用物理网卡，直接 Fail-Closed 报错不启动
+        let resolved_anchors = match resolve_anchor_uris_for_egress(
+            &config.anchor_peers,
+            egress_policy,
+            initial_nic.as_ref(),
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                set_native_socket_protector(None);
+                return Err(anyhow!("出口策略 ({}) 初始化失败: {e}", egress_policy.as_str()));
+            }
+        };
+
+        let dataplane_tcp_buf =
+            easytier_core::gateway::set_dataplane_tcp_buffer_size(config.effective_dataplane_tcp_buffer_bytes());
+        let copy_buf_bytes = config.effective_copy_buffer_bytes();
+
         let runtime = Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(config.effective_multi_thread_count().max(4) as usize)
             .thread_name("rustdesk-p2p")
             .enable_all()
             .build()
@@ -460,14 +640,15 @@ impl P2pEngine {
         let instance_name = format!("rd-p2p-{local_id}");
         let hostname = format!("rd-{local_id}");
 
-        let initial_nic = protector.as_ref().and_then(|p| p.current_info());
         let has_phys_nic = initial_nic.is_some();
         let has_verified_ipv6 = initial_nic.as_ref().is_some_and(|n| n.ipv6_index.is_some());
         let toml_str = match Self::build_easytier_toml(
             &config,
+            &resolved_anchors,
             &instance_name,
             &hostname,
             local_virtual_ip,
+            egress_policy,
             has_phys_nic,
             has_verified_ipv6,
         ) {
@@ -513,10 +694,14 @@ impl P2pEngine {
         }
 
         tracing::info!(
-            "RustDesk 嵌入式 P2P 引擎启动成功: id={}, virtual_ip={}, network={}, instance_id={}",
+            "RustDesk 嵌入式 P2P 引擎启动成功: id={}, virtual_ip={}, network={}, egress={}, proto={}, tcp_buf={}KiB, fec={}, instance_id={}",
             local_id,
             local_virtual_ip,
             net_name,
+            egress_policy.as_str(),
+            default_proto,
+            dataplane_tcp_buf / 1024,
+            config.enable_udp_fec,
             instance_id
         );
 
@@ -527,6 +712,9 @@ impl P2pEngine {
             process_management,
             protector,
             config,
+            egress_policy,
+            copy_buffer_bytes: copy_buf_bytes,
+            dataplane_tcp_buffer_bytes: dataplane_tcp_buf,
             instance_name,
             instance_id,
             running: Arc::new(AtomicBool::new(true)),
@@ -540,6 +728,7 @@ impl P2pEngine {
                 accepting: true,
                 handles: Vec::new(),
             })),
+            stream_registry: Arc::new(Mutex::new(StreamRegistry::new())),
             client_tunnel_quota: Arc::new(Semaphore::new(MAX_CLIENT_CONCURRENT_CONNS)),
             persistent_listener_quota: Arc::new(Semaphore::new(MAX_PERSISTENT_LISTENERS)),
             local_virtual_ip,
@@ -548,14 +737,16 @@ impl P2pEngine {
 
     fn build_easytier_toml(
         config: &P2pConfig,
+        effective_anchors: &[String],
         instance_name: &str,
         hostname: &str,
         virtual_ip: Ipv4Addr,
+        egress_policy: EgressPolicy,
         has_phys_nic: bool,
         has_verified_ipv6: bool,
     ) -> Result<String> {
         let mut peers_block = String::new();
-        for uri in &config.anchor_peers {
+        for uri in effective_anchors {
             let q = toml_quote(uri.trim())?;
             peers_block.push_str(&format!("[[peer]]\nuri = {q}\n"));
         }
@@ -571,9 +762,10 @@ impl P2pEngine {
             }
         }
 
-        let use_easytier_bind_device = !(config.bypass_tun_proxy && has_phys_nic);
-        // 纯 IPv4 物理网卡（无已验证全局 IPv6 索引）时自动关闭 EasyTier IPv6 影子监听，避免 [::]:0 报错
-        let enable_ipv6 = if config.bypass_tun_proxy && has_phys_nic {
+        let phys_binding = egress_policy.requires_physical_binding();
+        let use_easytier_bind_device = !(phys_binding && has_phys_nic);
+        // 物理绑定模式下仅在物理网卡具备已验证全局 IPv6 索引时开启 IPv6 监听，避免 [::]:0 报错或绕行泄露
+        let enable_ipv6 = if phys_binding && has_phys_nic {
             has_verified_ipv6
         } else {
             true
@@ -583,6 +775,8 @@ impl P2pEngine {
         let q_host = toml_quote(hostname)?;
         let q_net_name = toml_quote(config.network_name.trim())?;
         let q_net_secret = toml_quote(config.network_secret.trim())?;
+        let q_proto = toml_quote(config.default_protocol.trim())?;
+        let mt_count = config.effective_multi_thread_count();
 
         Ok(format!(
             r#"instance_name = {q_inst}
@@ -601,6 +795,7 @@ network_secret = {q_net_secret}
 
 {peers}
 [flags]
+default_protocol = {q_proto}
 no_tun = true
 use_smoltcp = true
 bind_device = {bind_dev}
@@ -615,7 +810,9 @@ disable_tcp_hole_punching = false
 disable_upnp = false
 latency_first = true
 multi_thread = true
+multi_thread_count = {mt_count}
 enable_encryption = true
+enable_udp_fec = {udp_fec}
 "#,
             stun = stun_quoted.join(", "),
             peers = peers_block,
@@ -625,6 +822,7 @@ enable_encryption = true
             quic = config.enable_quic_proxy,
             disable_kcp = !config.enable_kcp_proxy,
             disable_quic = !config.enable_quic_proxy,
+            udp_fec = config.enable_udp_fec,
         ))
     }
 
@@ -775,6 +973,7 @@ enable_encryption = true
         let running = self.running.clone();
         let registry = self.task_registry.clone();
         let rt_handle_child = self.runtime_handle.clone();
+        let copy_buf = self.copy_buffer_bytes;
 
         let spawn_res = self.task_registry.lock().spawn_if_active(
             &self.runtime_handle,
@@ -796,9 +995,13 @@ enable_encryption = true
                                 match TcpStream::connect(target_addr).await {
                                     Ok(mut local_stream) => {
                                         let _ = local_stream.set_nodelay(true);
-                                        if let Err(e) =
-                                            copy_bidirectional(&mut dp_stream, &mut local_stream)
-                                                .await
+                                        if let Err(e) = copy_bidirectional_with_sizes(
+                                            &mut dp_stream,
+                                            &mut local_stream,
+                                            copy_buf,
+                                            copy_buf,
+                                        )
+                                        .await
                                         {
                                             tracing::debug!(
                                                 "受控端桥接会话结束 ({}): {}",
@@ -1009,6 +1212,7 @@ enable_encryption = true
                 return Err(anyhow!("一次性回环监听在发布前已超过 TTL 截止时间"));
             }
 
+            let copy_buf = self.copy_buffer_bytes;
             self.task_registry.lock().spawn_if_active(
                 &self.runtime_handle,
                 async move {
@@ -1021,8 +1225,13 @@ enable_encryption = true
                                 return;
                             }
                             let _ = local_stream.set_nodelay(true);
-                            if let Err(e) =
-                                copy_bidirectional(&mut local_stream, &mut preconnected_dp).await
+                            if let Err(e) = copy_bidirectional_with_sizes(
+                                &mut local_stream,
+                                &mut preconnected_dp,
+                                copy_buf,
+                                copy_buf,
+                            )
+                            .await
                             {
                                 tracing::debug!("控制端一次性 P2P 桥接会话结束 ({}): {}", dst_vaddr, e);
                             }
@@ -1069,6 +1278,7 @@ enable_encryption = true
         let registry = self.task_registry.clone();
         let rt_handle_child = self.runtime_handle.clone();
         let target_id_for_loop = peer_id_trimmed.clone();
+        let copy_buf = self.copy_buffer_bytes;
         self.task_registry.lock().spawn_if_active(
             &self.runtime_handle,
             async move {
@@ -1106,9 +1316,13 @@ enable_encryption = true
                                 {
                                     Ok(mut dp_stream) => {
                                         tracing::info!("P2P 用户态数据平面已连通 {}", dst_vaddr);
-                                        if let Err(e) =
-                                            copy_bidirectional(&mut local_stream, &mut dp_stream)
-                                                .await
+                                        if let Err(e) = copy_bidirectional_with_sizes(
+                                            &mut local_stream,
+                                            &mut dp_stream,
+                                            copy_buf,
+                                            copy_buf,
+                                        )
+                                        .await
                                         {
                                             tracing::debug!(
                                                 "控制端 P2P 桥接会话结束 ({}): {}",
@@ -1142,6 +1356,126 @@ enable_encryption = true
             dst_vaddr
         );
         Ok(actual_port)
+    }
+
+    /// V2 零回环数据流打开接口：严格校验路由唯一性并直接建立至目标虚拟 21118 的 `DataPlaneTcpStream`，
+    /// 返回进程内受控流句柄 ID（不监听任何 `127.0.0.1` 裸端口，彻底杜绝同机进程抢连劫持）。
+    pub fn open_client_stream(&self, peer_rustdesk_id: &str, timeout: Duration) -> Result<u64> {
+        self.ensure_accepting()?;
+        let peer_id_trimmed = peer_rustdesk_id.trim().to_owned();
+        if peer_id_trimmed.is_empty() || peer_id_trimmed.len() > 64 {
+            return Err(anyhow!("目标 peer_rustdesk_id 非法"));
+        }
+        let permit = self
+            .client_tunnel_quota
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow!("控制端并发数据流配额已满({})", MAX_CLIENT_CONCURRENT_CONNS))?;
+
+        let peer_vip = rustdesk_id_to_virtual_ip(&peer_id_trimmed);
+        let dst_vaddr = SocketAddr::V4(SocketAddrV4::new(peer_vip, VIRTUAL_RUSTDESK_PORT));
+        let manager = self.manager.clone();
+        let inst_id = self.instance_id;
+        let dial_timeout = timeout.clamp(Duration::from_millis(500), Duration::from_secs(15));
+        let pid_check = peer_id_trimmed.clone();
+
+        let dp_stream = self.run_sync_timeout(dial_timeout + Duration::from_secs(2), async move {
+            verify_unique_peer_route_async(&manager, &inst_id, &pid_check, peer_vip).await?;
+            Self::connect_data_plane_with_retry(&manager, &inst_id, dst_vaddr, dial_timeout)
+                .await
+                .with_context(|| format!("远端 P2P 服务 {} 不可达", dst_vaddr))
+        })??;
+
+        let stream_id = self.stream_registry.lock().insert(dp_stream, permit)?;
+        tracing::info!(
+            "已建立零回环 P2P 直接数据流: stream_id={}, peer={} ({})",
+            stream_id,
+            peer_id_trimmed,
+            dst_vaddr
+        );
+        Ok(stream_id)
+    }
+
+    /// 从零回环数据流读取最多 `max_len` 字节；超时返回 `Ok(None)`，EOF 返回 `Ok(Some(Vec::new()))`。
+    pub fn stream_read(
+        &self,
+        stream_id: u64,
+        max_len: usize,
+        timeout: Duration,
+    ) -> Result<Option<Vec<u8>>> {
+        self.ensure_accepting()?;
+        if max_len == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let handle = self
+            .stream_registry
+            .lock()
+            .get(stream_id)
+            .ok_or_else(|| anyhow!("无效或已关闭的 P2P 数据流句柄: {stream_id}"))?;
+        let capped = max_len.min(MAX_COPY_BUFFER_BYTES);
+        let wait_dur = timeout.clamp(Duration::from_millis(10), Duration::from_secs(30));
+        let reader = handle.reader.clone();
+
+        self.run_sync_timeout(wait_dur + Duration::from_millis(500), async move {
+            let mut guard = reader.lock().await;
+            let mut buf = vec![0u8; capped];
+            match tokio::time::timeout(wait_dur, guard.read(&mut buf)).await {
+                Ok(Ok(n)) => {
+                    buf.truncate(n);
+                    Ok(Some(buf))
+                }
+                Ok(Err(e)) => Err(anyhow!("读取 P2P 数据流失败: {e}")),
+                Err(_) => Ok(None),
+            }
+        })?
+    }
+
+    /// 向零回环数据流写入字节；超时返回 `Ok(None)`，成功返回实际写入字节数 `Ok(Some(n))`。
+    pub fn stream_write(
+        &self,
+        stream_id: u64,
+        data: &[u8],
+        timeout: Duration,
+    ) -> Result<Option<usize>> {
+        self.ensure_accepting()?;
+        if data.is_empty() {
+            return Ok(Some(0));
+        }
+        let handle = self
+            .stream_registry
+            .lock()
+            .get(stream_id)
+            .ok_or_else(|| anyhow!("无效或已关闭的 P2P 数据流句柄: {stream_id}"))?;
+        let payload = data[..data.len().min(MAX_COPY_BUFFER_BYTES)].to_vec();
+        let wait_dur = timeout.clamp(Duration::from_millis(10), Duration::from_secs(30));
+        let writer = handle.writer.clone();
+
+        self.run_sync_timeout(wait_dur + Duration::from_millis(500), async move {
+            let mut guard = writer.lock().await;
+            match tokio::time::timeout(wait_dur, guard.write(&payload)).await {
+                Ok(Ok(n)) => Ok(Some(n)),
+                Ok(Err(e)) => Err(anyhow!("写入 P2P 数据流失败: {e}")),
+                Err(_) => Ok(None),
+            }
+        })?
+    }
+
+    /// 优雅半关闭写方向（发送 FIN）
+    pub fn stream_shutdown(&self, stream_id: u64) -> Result<()> {
+        let Some(handle) = self.stream_registry.lock().get(stream_id) else {
+            return Ok(());
+        };
+        let writer = handle.writer.clone();
+        self.run_sync_timeout(Duration::from_secs(2), async move {
+            let mut guard = writer.lock().await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), guard.shutdown()).await;
+        })?;
+        Ok(())
+    }
+
+    /// 关闭并释放零回环数据流句柄及其并发配额
+    pub fn stream_close(&self, stream_id: u64) {
+        let _ = self.stream_registry.lock().remove(stream_id);
     }
 
     /// 在控制端直接对目标节点执行带全链路超时的 RTT 与接收端字节确认吞吐压测
@@ -1244,6 +1578,11 @@ enable_encryption = true
             running: self.running.load(Ordering::Acquire),
             local_id: self.config.local_id.clone(),
             local_virtual_ip: self.local_virtual_ip.to_string(),
+            egress_policy: self.egress_policy.as_str().to_owned(),
+            proxy_tun_detected: detect_local_proxy_tun_name(),
+            default_protocol: self.config.default_protocol.clone(),
+            enable_udp_fec: self.config.enable_udp_fec,
+            dataplane_tcp_buffer_bytes: self.dataplane_tcp_buffer_bytes,
             physical_nic: nic,
             nic_degraded,
             udp_nat_type: "Detecting".to_owned(),
@@ -1418,9 +1757,13 @@ enable_encryption = true
             return Ok(());
         }
 
-        // 1. 立即撤销接纳、唤醒等待中的 host 绑定，并对全部任务发出中止请求（句柄保留至确认退出）
+        // 1. 立即撤销接纳、唤醒等待中的 host 绑定、清空全部零回环直连流，并对全部任务发出中止请求（句柄保留至确认退出）
         self.running.store(false, Ordering::SeqCst);
         self.finish_host_binding_slot(None);
+        let closed_streams = self.stream_registry.lock().close_all();
+        if closed_streams > 0 {
+            tracing::info!("停机已关闭 {} 条活跃零回环 P2P 数据流", closed_streams);
+        }
         self.task_registry.lock().close_and_abort_all();
 
         loop {
@@ -1586,19 +1929,29 @@ mod tests {
         assert!(ip1.octets()[3] >= 2 && ip1.octets()[3] <= 254);
     }
 
-    #[test]
-    fn debug_redacts_network_secret() {
-        let cfg = P2pConfig {
+    fn sample_cfg(secret: &str) -> P2pConfig {
+        P2pConfig {
             local_id: "100000001".to_owned(),
             anchor_peers: vec!["tcp://203.0.113.10:21119".to_owned()],
             network_name: "rd-test".to_owned(),
-            network_secret: "super-sensitive-secret-value-123456".to_owned(),
+            network_secret: secret.to_owned(),
             preferred_physical_nic: None,
-            bypass_tun_proxy: true,
+            egress_policy: Some(EgressPolicy::SystemDefault),
+            bypass_tun_proxy: false,
             enable_kcp_proxy: false,
             enable_quic_proxy: false,
+            default_protocol: "udp".to_owned(),
+            enable_udp_fec: false,
+            dataplane_tcp_buffer_bytes: DEFAULT_DATAPLANE_TCP_BUFFER_BYTES,
+            copy_buffer_bytes: DEFAULT_COPY_BUFFER_BYTES,
+            multi_thread_count: DEFAULT_MULTI_THREAD_COUNT,
             stun_servers: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn debug_redacts_network_secret() {
+        let cfg = sample_cfg("super-sensitive-secret-value-123456");
         let rendered = format!("{cfg:?}");
         assert!(!rendered.contains("super-sensitive-secret-value-123456"));
         assert!(rendered.contains("REDACTED"));
@@ -1609,26 +1962,66 @@ mod tests {
         assert!(toml_quote("normal-value").is_ok());
         assert!(toml_quote("bad\nline").is_err());
         assert!(validate_anchor_uri("tcp://203.0.113.10:21119").is_ok());
+        assert!(validate_anchor_uri("udp://203.0.113.10:21119").is_ok());
+        assert!(validate_anchor_uri("wss://anchor.example.com:443/p2p").is_ok());
         assert!(validate_anchor_uri("http://203.0.113.10:80").is_err());
         assert!(validate_anchor_uri("tcp://203.0.113.10:21119\ninjected").is_err());
     }
 
     #[test]
     fn start_rejects_weak_revoked_and_proxy_enabled_configs() {
-        let base = |secret: &str, kcp: bool| P2pConfig {
-            local_id: "100000001".to_owned(),
-            anchor_peers: vec!["tcp://203.0.113.10:21119".to_owned()],
-            network_name: "rd-test".to_owned(),
-            network_secret: secret.to_owned(),
-            preferred_physical_nic: None,
-            bypass_tun_proxy: true,
-            enable_kcp_proxy: kcp,
-            enable_quic_proxy: false,
-            stun_servers: vec![],
-        };
-        assert!(P2pEngine::start(base("short", false)).is_err());
-        assert!(P2pEngine::start(base(REVOKED_DEMO_SECRET, false)).is_err());
-        assert!(P2pEngine::start(base("0123456789abcdef01234567", true)).is_err());
+        let mut c1 = sample_cfg("short");
+        assert!(P2pEngine::start(c1.clone()).is_err());
+
+        c1.network_secret = REVOKED_DEMO_SECRET.to_owned();
+        assert!(P2pEngine::start(c1.clone()).is_err());
+
+        c1.network_secret = "0123456789abcdef01234567".to_owned();
+        c1.enable_kcp_proxy = true;
+        assert!(P2pEngine::start(c1.clone()).is_err());
+
+        c1.enable_kcp_proxy = false;
+        c1.default_protocol = "icmp".to_owned();
+        assert!(P2pEngine::start(c1).is_err());
+    }
+
+    #[test]
+    fn egress_policy_defaults_to_system_default_and_honors_legacy_flag() {
+        let v2_default: P2pConfig = serde_json::from_value(serde_json::json!({
+            "local_id": "100000001",
+            "anchor_peers": ["udp://203.0.113.10:21119"],
+            "network_name": "rd-test",
+            "network_secret": "0123456789abcdef"
+        }))
+        .unwrap();
+        assert_eq!(v2_default.effective_egress_policy(), EgressPolicy::SystemDefault);
+        assert_eq!(v2_default.default_protocol, "udp");
+        assert!(!v2_default.enable_udp_fec);
+        assert_eq!(v2_default.effective_dataplane_tcp_buffer_bytes(), 1024 * 1024);
+
+        let legacy_bypass: P2pConfig = serde_json::from_value(serde_json::json!({
+            "local_id": "100000001",
+            "anchor_peers": ["tcp://203.0.113.10:21119"],
+            "network_name": "rd-test",
+            "network_secret": "0123456789abcdef",
+            "bypass_tun_proxy": true
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy_bypass.effective_egress_policy(),
+            EgressPolicy::BypassLocalProxyTun
+        );
+    }
+
+    #[test]
+    fn dataplane_tcp_buffer_setter_clamps_to_safe_bounds() {
+        let low = easytier_core::gateway::set_dataplane_tcp_buffer_size(4096);
+        assert_eq!(low, MIN_DATAPLANE_TCP_BUFFER_BYTES);
+        let high = easytier_core::gateway::set_dataplane_tcp_buffer_size(64 * 1024 * 1024);
+        assert_eq!(high, MAX_DATAPLANE_TCP_BUFFER_BYTES);
+        let one_mib = easytier_core::gateway::set_dataplane_tcp_buffer_size(1024 * 1024);
+        assert_eq!(one_mib, 1024 * 1024);
+        assert_eq!(easytier_core::gateway::dataplane_tcp_buffer_size(), 1024 * 1024);
     }
 
     #[test]
@@ -1687,35 +2080,35 @@ mod tests {
 
     #[test]
     fn build_toml_disables_ipv6_when_physical_nic_lacks_verified_ipv6() {
-        let cfg = P2pConfig {
-            local_id: "100000002".to_owned(),
-            anchor_peers: vec!["tcp://203.0.113.10:21119".to_owned()],
-            network_name: "rd-test".to_owned(),
-            network_secret: "0123456789abcdef01234567".to_owned(),
-            preferred_physical_nic: None,
-            bypass_tun_proxy: true,
-            enable_kcp_proxy: false,
-            enable_quic_proxy: false,
-            stun_servers: vec![],
-        };
+        let mut cfg = sample_cfg("0123456789abcdef01234567");
+        cfg.local_id = "100000002".to_owned();
+        cfg.egress_policy = Some(EgressPolicy::BypassLocalProxyTun);
         let toml_v4_only = P2pEngine::build_easytier_toml(
             &cfg,
+            &cfg.anchor_peers,
             "rd-p2p-100000002",
             "rd-100000002",
             Ipv4Addr::new(10, 144, 1, 2),
+            EgressPolicy::BypassLocalProxyTun,
             true,
             false,
         )
         .unwrap();
         assert!(toml_v4_only.contains("enable_ipv6 = false"));
+        assert!(toml_v4_only.contains("default_protocol = \"udp\""));
+        assert!(toml_v4_only.contains("enable_udp_fec = false"));
         let parsed_v4 = TomlConfigLoader::new_from_str(&toml_v4_only).unwrap();
         assert!(!parsed_v4.get_flags().enable_ipv6);
+        assert_eq!(parsed_v4.get_flags().default_protocol, "udp");
+        assert!(!parsed_v4.get_flags().enable_udp_fec);
 
         let toml_dual = P2pEngine::build_easytier_toml(
             &cfg,
+            &cfg.anchor_peers,
             "rd-p2p-100000002",
             "rd-100000002",
             Ipv4Addr::new(10, 144, 1, 2),
+            EgressPolicy::BypassLocalProxyTun,
             true,
             true,
         )
@@ -1723,5 +2116,115 @@ mod tests {
         assert!(toml_dual.contains("enable_ipv6 = true"));
         let parsed_dual = TomlConfigLoader::new_from_str(&toml_dual).unwrap();
         assert!(parsed_dual.get_flags().enable_ipv6);
+    }
+
+    #[test]
+    fn smoltcp_1mib_buffer_advertises_tcp_window_scaling_in_syn() {
+        use smoltcp::{
+            iface::{Config as IfaceConfig, Interface, SocketSet},
+            phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken},
+            socket::tcp,
+            time::Instant as SmolInstant,
+            wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Packet, TcpPacket, TcpRepr},
+        };
+
+        struct CaptureDevice {
+            emitted: Vec<Vec<u8>>,
+        }
+        struct DummyRx;
+        impl RxToken for DummyRx {
+            fn consume<R, F>(self, _f: F) -> R
+            where
+                F: FnOnce(&[u8]) -> R,
+            {
+                unreachable!()
+            }
+        }
+        struct CaptureTx<'a>(&'a mut Vec<Vec<u8>>);
+        impl<'a> TxToken for CaptureTx<'a> {
+            fn consume<R, F>(self, len: usize, f: F) -> R
+            where
+                F: FnOnce(&mut [u8]) -> R,
+            {
+                let mut buf = vec![0u8; len];
+                let res = f(&mut buf);
+                self.0.push(buf);
+                res
+            }
+        }
+        impl Device for CaptureDevice {
+            type RxToken<'a> = DummyRx where Self: 'a;
+            type TxToken<'a> = CaptureTx<'a> where Self: 'a;
+            fn receive(
+                &mut self,
+                _timestamp: SmolInstant,
+            ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+                None
+            }
+            fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+                Some(CaptureTx(&mut self.emitted))
+            }
+            fn capabilities(&self) -> DeviceCapabilities {
+                let mut caps = DeviceCapabilities::default();
+                caps.medium = Medium::Ip;
+                caps.max_transmission_unit = 1284;
+                caps
+            }
+        }
+
+        let buf_size = easytier_core::gateway::set_dataplane_tcp_buffer_size(
+            DEFAULT_DATAPLANE_TCP_BUFFER_BYTES,
+        );
+        assert_eq!(buf_size, 1024 * 1024);
+
+        let mut device = CaptureDevice {
+            emitted: Vec::new(),
+        };
+        let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
+        iface_cfg.random_seed = 42;
+        let mut iface = Interface::new(iface_cfg, &mut device, SmolInstant::ZERO);
+        iface.update_ip_addrs(|addrs| {
+            addrs
+                .push(IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 144, 0, 1)), 16))
+                .unwrap();
+        });
+
+        let mut sockets = SocketSet::new(vec![]);
+        let mut client = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; buf_size]),
+            tcp::SocketBuffer::new(vec![0u8; buf_size]),
+        );
+        client
+            .connect(
+                iface.context(),
+                (Ipv4Address::new(10, 144, 0, 2), 21118),
+                40000,
+            )
+            .unwrap();
+        let handle = sockets.add(client);
+
+        iface.poll_egress(SmolInstant::ZERO, &mut device, &mut sockets);
+        assert!(
+            !device.emitted.is_empty(),
+            "smoltcp 1 MiB TCP socket 应发出 SYN 报文"
+        );
+        let ip = Ipv4Packet::new_checked(&device.emitted[0]).expect("valid IPv4 packet");
+        let tcp_pkt = TcpPacket::new_checked(ip.payload()).expect("valid TCP packet");
+        assert!(tcp_pkt.syn(), "首包必须为 TCP SYN");
+        let repr = TcpRepr::parse(
+            &tcp_pkt,
+            &IpAddress::Ipv4(ip.src_addr()),
+            &IpAddress::Ipv4(ip.dst_addr()),
+            &ChecksumCapabilities::ignored(),
+        )
+        .expect("valid TcpRepr");
+        let scale = repr
+            .window_scale
+            .expect("SYN 必须携带 TCP Window Scale 选项以突破 64 KiB 窗口上限");
+        assert!(
+            scale >= 4,
+            "1 MiB 接收缓冲要求 window_scale >= 4，实际={scale}"
+        );
+        assert_eq!(sockets.get::<tcp::Socket>(handle).recv_capacity(), buf_size);
     }
 }

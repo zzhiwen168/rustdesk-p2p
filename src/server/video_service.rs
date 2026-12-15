@@ -652,6 +652,9 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
     let mut quality = video_qos.ratio();
+    let mut applied_fps = video_qos.fps();
+    // 在首次构建硬件编码器前先同步目标编码帧率，避免 60 FPS 首帧按默认 30 FPS 建错 RC 上下文
+    scrap::codec::set_target_encode_fps(applied_fps);
     let record_incoming = config::option2bool(
         "allow-auto-record-incoming",
         &Config::get_option("allow-auto-record-incoming"),
@@ -728,6 +731,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut repeat_encode_counter = 0;
     let repeat_encode_max = 10;
     let mut encode_fail_counter = 0;
+    let mut sw_slow_streak = 0usize;
     let mut first_frame = true;
     // Set once the encoder emits its first packet; until then it may legitimately return nothing.
     let mut encoder_warmed_up = false;
@@ -751,6 +755,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         check_qos(
             &mut encoder,
             &mut quality,
+            &mut applied_fps,
             &mut spf,
             client_record,
             &mut send_counter,
@@ -874,6 +879,8 @@ fn run(vs: VideoService) -> ResultType<()> {
                         frame,
                         ms,
                         &mut encoder,
+                        use_i444,
+                        &mut sw_slow_streak,
                         recorder.clone(),
                         &mut encode_fail_counter,
                         &mut first_frame,
@@ -940,6 +947,8 @@ fn run(vs: VideoService) -> ResultType<()> {
                             EncodeInput::YUV(&yuv),
                             ms,
                             &mut encoder,
+                            use_i444,
+                            &mut sw_slow_streak,
                             recorder.clone(),
                             &mut encode_fail_counter,
                             &mut first_frame,
@@ -1280,6 +1289,8 @@ fn handle_one_frame(
     frame: EncodeInput,
     ms: i64,
     encoder: &mut Encoder,
+    use_i444: bool,
+    sw_slow_streak: &mut usize,
     recorder: Arc<Mutex<Option<Recorder>>>,
     encode_fail_counter: &mut usize,
     first_frame: &mut bool,
@@ -1300,8 +1311,58 @@ fn handle_one_frame(
     let mut vpx_no_output = false;
     let first = *first_frame;
     *first_frame = false;
+    let encode_start = Instant::now();
     match encoder.encode_to_message(frame, ms) {
         Ok(mut vf) => {
+            if !encoder.is_hardware() && !first {
+                const SW_I444_COOLDOWN: Duration = Duration::from_secs(60);
+                static SW_I444_COOLDOWN_UNTIL: std::sync::OnceLock<
+                    std::sync::Mutex<Option<Instant>>,
+                > = std::sync::OnceLock::new();
+                let elapsed_ms = encode_start.elapsed().as_millis();
+                if use_i444 {
+                    // 按当前编码器实例独立统计连续慢帧（避免多屏并发互相清零）；连续 5 帧超 35ms 触发熔断并锁定 60 秒冷却期
+                    if elapsed_ms > 35 {
+                        *sw_slow_streak = sw_slow_streak.saturating_add(1);
+                        if *sw_slow_streak >= 5 {
+                            *sw_slow_streak = 0;
+                            let lock = SW_I444_COOLDOWN_UNTIL
+                                .get_or_init(|| std::sync::Mutex::new(None));
+                            if let Ok(mut guard) = lock.lock() {
+                                *guard = Some(Instant::now() + SW_I444_COOLDOWN);
+                            }
+                            scrap::codec::set_sw_i444_within_budget(false);
+                            log::warn!(
+                                "soft I444 encode exceeded budget ({}ms), downgrade to I420 for 60s",
+                                elapsed_ms
+                            );
+                        }
+                    } else {
+                        *sw_slow_streak = 0;
+                    }
+                } else {
+                    *sw_slow_streak = 0;
+                    // 熔断切回 I420 后，在 60 秒冷却期内禁止因 I420 编码快而立即解锁，避免 I444/I420 乒乓重建
+                    if !scrap::codec::sw_i444_within_budget() && elapsed_ms < 20 {
+                        let lock = SW_I444_COOLDOWN_UNTIL
+                            .get_or_init(|| std::sync::Mutex::new(None));
+                        let cooled_down = match lock.lock() {
+                            Ok(mut guard) => match *guard {
+                                Some(until) if Instant::now() < until => false,
+                                _ => {
+                                    *guard = None;
+                                    true
+                                }
+                            },
+                            Err(_) => false,
+                        };
+                        if cooled_down {
+                            scrap::codec::set_sw_i444_within_budget(true);
+                            log::info!("soft I444 cooldown expired, allow probing I444 again");
+                        }
+                    }
+                }
+            }
             *encode_fail_counter = 0;
             *encoder_warmed_up = true;
             vf.display = display as _;
@@ -1465,6 +1526,7 @@ pub fn make_display_changed_msg(
 fn check_qos(
     encoder: &mut Encoder,
     ratio: &mut f32,
+    applied_fps: &mut u32,
     spf: &mut Duration,
     client_record: bool,
     send_counter: &mut usize,
@@ -1473,12 +1535,18 @@ fn check_qos(
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
-    if *ratio != video_qos.ratio() {
+    let new_fps = video_qos.fps();
+    scrap::codec::set_target_encode_fps(new_fps);
+    let ratio_changed = *ratio != video_qos.ratio();
+    // 只要目标帧率跨入、跨出或位于高帧率区间（>30 FPS）且相对上次生效帧率发生任意变化，即同步重算编码器码率（消除 56->60 FPS 等盲区）
+    let fps_recalc_needed = new_fps != *applied_fps && (new_fps > 30 || *applied_fps > 30);
+    if ratio_changed || fps_recalc_needed {
         *ratio = video_qos.ratio();
+        *applied_fps = new_fps;
         if encoder.support_changing_quality() {
             allow_err!(encoder.set_quality(*ratio));
             video_qos.store_bitrate(encoder.bitrate());
-        } else {
+        } else if ratio_changed {
             // Now only vaapi doesn't support changing quality
             if !video_qos.in_vbr_state() && !video_qos.latest_quality().is_custom() {
                 log::info!("switch to change quality");

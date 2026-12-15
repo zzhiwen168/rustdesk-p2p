@@ -1,5 +1,9 @@
 use crate::{
-    codec::{base_bitrate, codec_thread_num, enable_hwcodec_option, EncoderApi, EncoderCfg},
+    codec::{
+        base_bitrate, calibrate_bitrate_for_fps, codec_thread_num, enable_hwcodec_option,
+        p2p_hd_bitrate_cap_kbps, p2p_high_quality_enabled, target_encode_fps, EncoderApi,
+        EncoderCfg, BR_BALANCED,
+    },
     convert::*,
     CodecFormat, EncodeInput, ImageFormat, ImageRgb, Pixfmt, HW_STRIDE_ALIGN,
 };
@@ -57,6 +61,7 @@ pub struct HwRamEncoder {
     pub format: DataFormat,
     pub pixfmt: AVPixelFormat,
     bitrate: u32, //kbs
+    configured_fps: u32,
     config: HwRamEncoderConfig,
 }
 
@@ -68,8 +73,14 @@ impl EncoderApi for HwRamEncoder {
         match cfg {
             EncoderCfg::HWRAM(config) => {
                 let rc = Self::rate_control(&config);
-                let mut bitrate =
-                    Self::bitrate(&config.name, config.width, config.height, config.quality);
+                let target_fps = target_encode_fps().clamp(30, 60);
+                let mut bitrate = Self::calc_bitrate_with_configured_fps(
+                    config.width,
+                    config.height,
+                    config.quality,
+                    config.name.contains("h264"),
+                    target_fps,
+                );
                 bitrate = Self::check_bitrate_range(&config, bitrate);
                 let gop = config.keyframe_interval.unwrap_or(DEFAULT_GOP as _) as i32;
                 let ctx = EncodeContext {
@@ -80,7 +91,7 @@ impl EncoderApi for HwRamEncoder {
                     pixfmt: DEFAULT_PIXFMT,
                     align: HW_STRIDE_ALIGN as _,
                     kbs: bitrate as i32,
-                    fps: DEFAULT_FPS,
+                    fps: target_fps as i32,
                     gop,
                     quality: DEFAULT_HW_QUALITY,
                     rc,
@@ -102,6 +113,7 @@ impl EncoderApi for HwRamEncoder {
                         format,
                         pixfmt: ctx.pixfmt,
                         bitrate,
+                        configured_fps: target_fps,
                         config,
                     }),
                     Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
@@ -174,11 +186,12 @@ impl EncoderApi for HwRamEncoder {
     }
 
     fn set_quality(&mut self, ratio: f32) -> ResultType<()> {
-        let mut bitrate = Self::bitrate(
-            &self.config.name,
+        let mut bitrate = Self::calc_bitrate_with_configured_fps(
             self.config.width,
             self.config.height,
             ratio,
+            self.config.name.contains("h264"),
+            self.configured_fps,
         );
         if bitrate > 0 {
             bitrate = Self::check_bitrate_range(&self.config, bitrate);
@@ -256,6 +269,22 @@ impl HwRamEncoder {
     }
 
     pub fn calc_bitrate(width: usize, height: usize, ratio: f32, h264: bool) -> u32 {
+        Self::calc_bitrate_with_configured_fps(
+            width,
+            height,
+            ratio,
+            h264,
+            target_encode_fps().clamp(30, 60),
+        )
+    }
+
+    pub fn calc_bitrate_with_configured_fps(
+        width: usize,
+        height: usize,
+        ratio: f32,
+        h264: bool,
+        configured_fps: u32,
+    ) -> u32 {
         let base = base_bitrate(width as _, height as _) as f32 * ratio;
         let threshold = 2000.0;
         let decay_rate = 0.001; // 1000 * 0.001 = 1
@@ -279,7 +308,20 @@ impl HwRamEncoder {
                 1.5
             }
         };
-        (base * factor) as u32
+        let mut bitrate = (base * factor) as u32;
+        let fps = target_encode_fps();
+        // 当已创建编码器的配置帧率与当前实际运行帧率存在差异（例如 30/45fps RC 实际跑 60fps）时，
+        // 传入精确的 `configured_fps` 由 `calibrate_bitrate_for_fps` 按真实比例折算标称码率，避免实际输出失真或冲垮链路。
+        let cfg_fps = configured_fps.max(30);
+        if !cfg!(target_os = "android") && p2p_high_quality_enabled() && ratio >= BR_BALANCED {
+            let cap = p2p_hd_bitrate_cap_kbps(width as u32, height as u32);
+            let boosted = ((bitrate as f32) * 1.60).round() as u32;
+            bitrate = calibrate_bitrate_for_fps(boosted, fps, cfg_fps, Some(cap));
+        } else if !cfg!(target_os = "android") && fps > 30 {
+            let standard_cap = p2p_hd_bitrate_cap_kbps(width as u32, height as u32);
+            bitrate = calibrate_bitrate_for_fps(bitrate, fps, cfg_fps, Some(standard_cap));
+        }
+        bitrate
     }
 
     pub fn check_bitrate_range(_config: &HwRamEncoderConfig, bitrate: u32) -> u32 {

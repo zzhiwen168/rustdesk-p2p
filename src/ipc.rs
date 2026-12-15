@@ -2091,6 +2091,8 @@ fn remove_preserved_keys(options: &mut HashMap<String, String>) {
     for &key in keys::IPC_PRESERVED_KEYS {
         options.remove(key);
     }
+    // 禁止 P2P 私有网络密钥经由普通 Data::Options 同步或落盘至 RustDesk2.toml
+    crate::p2p_config::strip_forbidden_p2p_option_keys(options);
 }
 
 fn cache_ipc_options(options: HashMap<String, String>) {

@@ -1,0 +1,93 @@
+diff --git a/easytier-core/src/gateway/dataplane/mod.rs b/easytier-core/src/gateway/dataplane/mod.rs
+index 9ec1397..8ca73cb 100644
+--- a/easytier-core/src/gateway/dataplane/mod.rs
++++ b/easytier-core/src/gateway/dataplane/mod.rs
+@@ -96,6 +96,7 @@ pub use self::{
+         DataPlaneResourceId,
+     },
+     session::{DataPlaneSession, DataPlaneSessionLimits},
++    stack::{dataplane_tcp_buffer_size, set_dataplane_tcp_buffer_size},
+     tcp::{DataPlaneTcpListener, DataPlaneTcpStream},
+     udp::DataPlaneUdpSocket,
+ };
+diff --git a/easytier-core/src/gateway/dataplane/stack.rs b/easytier-core/src/gateway/dataplane/stack.rs
+index 61e5b2b..c4b803c 100644
+--- a/easytier-core/src/gateway/dataplane/stack.rs
++++ b/easytier-core/src/gateway/dataplane/stack.rs
+@@ -2,9 +2,34 @@
+ 
+ use std::{
+     net::IpAddr,
+-    sync::{Arc, Weak},
++    sync::{
++        Arc, Weak,
++        atomic::{AtomicUsize, Ordering},
++    },
+ };
+ 
++/// Default per-socket TCP RX/TX buffer size (1 MiB) for the userspace smoltcp data plane.
++/// At 120 ms RTT, 1 MiB raises the single-flow BDP ceiling from ~8.74 Mbps (128 KiB) to ~69.9 Mbps.
++pub const DEFAULT_DATAPLANE_TCP_BUFFER_SIZE: usize = 1024 * 1024;
++pub const MIN_DATAPLANE_TCP_BUFFER_SIZE: usize = 128 * 1024;
++pub const MAX_DATAPLANE_TCP_BUFFER_SIZE: usize = 4 * 1024 * 1024;
++
++static DATAPLANE_TCP_BUFFER_SIZE: AtomicUsize =
++    AtomicUsize::new(DEFAULT_DATAPLANE_TCP_BUFFER_SIZE);
++
++/// Configure the per-socket TCP RX/TX window buffer size used by newly created `SmoltcpPlane`
++/// instances, clamped to `[128 KiB, 4 MiB]`. Returns the effective clamped size in bytes.
++pub fn set_dataplane_tcp_buffer_size(bytes: usize) -> usize {
++    let clamped = bytes.clamp(MIN_DATAPLANE_TCP_BUFFER_SIZE, MAX_DATAPLANE_TCP_BUFFER_SIZE);
++    DATAPLANE_TCP_BUFFER_SIZE.store(clamped, Ordering::Release);
++    clamped
++}
++
++/// Read the currently configured `SmoltcpPlane` per-socket TCP RX/TX buffer size in bytes.
++pub fn dataplane_tcp_buffer_size() -> usize {
++    DATAPLANE_TCP_BUFFER_SIZE.load(Ordering::Acquire)
++}
++
+ use smoltcp::wire::Ipv4Packet;
+ use tokio::{
+     sync::{Mutex, mpsc},
+@@ -80,6 +105,7 @@ impl SmoltcpPlane {
+         // A fixed seed replays IP IDs after the last consumer closes and the
+         // stack is recreated, potentially reusing a remote shallow-cache route.
+         let interface_config = Self::interface_config(rand::random());
++        let tcp_buf_size = dataplane_tcp_buffer_size();
+         let net = Net::new(
+             device,
+             NetConfig::new(
+@@ -95,12 +121,12 @@ impl SmoltcpPlane {
+                         .expect("validated IPv4 address"),
+                 ],
+                 Some(BufferSize {
+-                    tcp_rx_size: 1024 * 128,
+-                    tcp_tx_size: 1024 * 128,
+-                    udp_rx_size: 1024 * 128,
+-                    udp_tx_size: 1024 * 128,
+-                    udp_rx_meta_size: 128,
+-                    udp_tx_meta_size: 128,
++                    tcp_rx_size: tcp_buf_size,
++                    tcp_tx_size: tcp_buf_size,
++                    udp_rx_size: 1024 * 256,
++                    udp_tx_size: 1024 * 256,
++                    udp_rx_meta_size: 256,
++                    udp_tx_meta_size: 256,
+                 }),
+             ),
+         );
+diff --git a/easytier-core/src/gateway/mod.rs b/easytier-core/src/gateway/mod.rs
+index 748e404..7181173 100644
+--- a/easytier-core/src/gateway/mod.rs
++++ b/easytier-core/src/gateway/mod.rs
+@@ -24,7 +24,8 @@ pub use dataplane::{
+     DataPlaneCompletionDescriptor, DataPlaneCompletionStatus, DataPlaneError, DataPlaneErrorKind,
+     DataPlaneOperationId, DataPlaneOperationKind, DataPlaneOperationOutcome,
+     DataPlaneOperationResult, DataPlaneResourceId, DataPlaneSession, DataPlaneSessionLimits,
+-    DataPlaneTcpListener, DataPlaneTcpStream, DataPlaneUdpSocket,
++    DataPlaneTcpListener, DataPlaneTcpStream, DataPlaneUdpSocket, dataplane_tcp_buffer_size,
++    set_dataplane_tcp_buffer_size,
+ };
+ #[cfg(feature = "proxy-smoltcp-stack")]
+ pub(crate) use port_forward::{PortForwardAdapter, PreparedPortForwards};

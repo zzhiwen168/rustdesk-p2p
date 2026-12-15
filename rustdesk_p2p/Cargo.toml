@@ -23,7 +23,7 @@ path = "src/bin/poc.rs"
 anyhow = "1.0"
 async-trait = "0.1.92"
 clap = { version = "4.6.7", features = ["derive"] }
-easytier = { git = "https://github.com/EasyTier/EasyTier.git", rev = "4efa852c54018ccfb8a86a577827dabc821dd75a", default-features = false, features = [
+easytier = { path = "../.easytier-upstream/easytier", default-features = false, features = [
     "aes-gcm",
     "ring-crypto",
     "smoltcp",
@@ -31,11 +31,12 @@ easytier = { git = "https://github.com/EasyTier/EasyTier.git", rev = "4efa852c54
     "ffi-dataplane",
     "upnp",
     "tcp-hole-punch",
+    "websocket",
     "zstd",
     "management",
     "logging",
 ] }
-easytier-core = { git = "https://github.com/EasyTier/EasyTier.git", rev = "4efa852c54018ccfb8a86a577827dabc821dd75a", default-features = false, features = [
+easytier-core = { path = "../.easytier-upstream/easytier-core", default-features = false, features = [
     "proxy-smoltcp-stack",
     "management",
     "web-client",
@@ -55,6 +56,14 @@ uuid = { version = "1.26", features = ["v4"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Networking_WinSock",
+] }
+
+[dev-dependencies]
+smoltcp = { version = "0.14.0", default-features = false, features = [
+    "std",
+    "medium-ip",
+    "proto-ipv4",
+    "socket-tcp",
 ] }
 
 [profile.release]

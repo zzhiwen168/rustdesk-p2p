@@ -318,6 +318,10 @@ pub fn core_main() -> Option<CoreMainAction> {
                 #[cfg(windows)]
                 hbb_common::allow_err!(crate::platform::windows::uninstall_cert());
                 return None;
+            } else if args[0] == "--p2p-admin-dialog" {
+                #[cfg(windows)]
+                crate::p2p_ipc::run_p2p_admin_dialog();
+                return None;
             } else if args[0] == "--install-idd" {
                 #[cfg(windows)]
                 if crate::virtual_display_manager::is_virtual_display_supported() {

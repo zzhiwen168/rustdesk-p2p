@@ -2090,5 +2090,27 @@ class RustdeskImpl {
     throw UnimplementedError("mainDeployDevice");
   }
 
+  Future<String> mainP2pGetDashboardJson({dynamic hint}) {
+    return Future.value(
+        '{"mode":"web","service_connected":false,"has_dll":false,"enabled":false,"profiles":[],"physical_nics":[]}');
+  }
+
+  Future<String> mainP2pOpenAdminManager({dynamic hint}) {
+    return Future.value('Web 版不支持本地 P2P 管理');
+  }
+
+  Future<String> mainP2pPortableApplyAction(
+      {required String actionJson, dynamic hint}) {
+    return Future.value('{"ok":false,"error":"Web 版不支持本地 P2P 管理"}');
+  }
+
+  String mainP2pGetVideoQualityPreset({dynamic hint}) {
+    return 'standard';
+  }
+
+  String mainP2pSetVideoQualityPreset({required String preset, dynamic hint}) {
+    return 'standard';
+  }
+
   void dispose() {}
 }
