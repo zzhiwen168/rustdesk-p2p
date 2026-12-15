@@ -228,6 +228,7 @@ fn vpx_dropped_capture_repeats_the_latest_frame() {
         let latest_yuv = [2];
         refresh.on_frame(&EncodeInput::YUV(&latest_yuv));
         let mut normal_failures = 0;
+        let mut sw_slow_streak = 0usize;
         let mut first_frame = false;
         let mut encoder_warmed_up = false;
         let result = handle_one_frame(
@@ -236,6 +237,8 @@ fn vpx_dropped_capture_repeats_the_latest_frame() {
             EncodeInput::YUV(&latest_yuv),
             100,
             &mut encoder,
+            false,
+            &mut sw_slow_streak,
             recorder.clone(),
             &mut normal_failures,
             &mut first_frame,
@@ -287,6 +290,7 @@ fn captured_frame_errors_do_not_enable_repeat() {
         let (mut encoder, state) = encoder(&[outcome, Outcome::Frame]);
         refresh.on_frame(&EncodeInput::YUV(&[1]));
         let mut normal_failures = 0;
+        let mut sw_slow_streak = 0usize;
         let mut first_frame = false;
         let mut encoder_warmed_up = false;
         let result = handle_one_frame(
@@ -295,6 +299,8 @@ fn captured_frame_errors_do_not_enable_repeat() {
             EncodeInput::YUV(&[1]),
             0,
             &mut encoder,
+            false,
+            &mut sw_slow_streak,
             recorder.clone(),
             &mut normal_failures,
             &mut first_frame,
@@ -526,6 +532,7 @@ fn repeats_leave_normal_failure_tracking_and_switching_intact() {
     refresh.on_frame(&EncodeInput::YUV(&[1]));
     refresh.on_encoded(true);
     let mut normal_failures = 0;
+    let mut sw_slow_streak = 0usize;
     let mut first_frame = false;
     let mut encoder_warmed_up = false;
     handle_one_frame(
@@ -534,6 +541,8 @@ fn repeats_leave_normal_failure_tracking_and_switching_intact() {
         EncodeInput::YUV(&[1]),
         0,
         &mut encoder,
+        false,
+        &mut sw_slow_streak,
         recorder.clone(),
         &mut normal_failures,
         &mut first_frame,
@@ -552,6 +561,8 @@ fn repeats_leave_normal_failure_tracking_and_switching_intact() {
             EncodeInput::YUV(&[1]),
             0,
             &mut encoder,
+            false,
+            &mut sw_slow_streak,
             recorder.clone(),
             &mut normal_failures,
             &mut first_frame,
@@ -567,6 +578,8 @@ fn repeats_leave_normal_failure_tracking_and_switching_intact() {
         EncodeInput::YUV(&[1]),
         0,
         &mut encoder,
+        false,
+        &mut sw_slow_streak,
         recorder.clone(),
         &mut normal_failures,
         &mut first_frame,
