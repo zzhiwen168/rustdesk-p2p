@@ -42,7 +42,7 @@ class _P2pSettingsCardState extends State<P2pSettingsCard> {
     if (!mounted) return;
     setState(() => _loading = true);
     try {
-      final raw = await bind.mainP2pGetDashboardJson();
+      final raw = await bind.mainP2PGetDashboardJson();
       final decoded = jsonDecode(raw);
       if (mounted && decoded is Map<String, dynamic>) {
         setState(() {
@@ -85,7 +85,7 @@ class _P2pSettingsCardState extends State<P2pSettingsCard> {
       _statusNotice = null;
     });
     try {
-      final err = await bind.mainP2pOpenAdminManager();
+      final err = await bind.mainP2POpenAdminManager();
       if (mounted) {
         setState(() {
           _busy = false;
@@ -129,7 +129,7 @@ class _P2pSettingsCardState extends State<P2pSettingsCard> {
     });
     try {
       final raw =
-          await bind.mainP2pPortableApplyAction(actionJson: jsonEncode(action));
+          await bind.mainP2PPortableApplyAction(actionJson: jsonEncode(action));
       final res = jsonDecode(raw);
       if (mounted && res is Map<String, dynamic>) {
         if (res['ok'] == true) {
@@ -542,7 +542,7 @@ class _P2pSettingsCardState extends State<P2pSettingsCard> {
                                 ? null
                                 : () => _applyPortableAction({
                                       'op': 'delete_profile',
-                                      'id': activeProfile['id'],
+                                      'id': activeProfile?['id'],
                                     }),
                             icon: const Icon(Icons.delete_outline,
                                 size: 16, color: Colors.red),

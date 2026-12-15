@@ -2160,9 +2160,10 @@ class _DisplayState extends State<_Display> {
   }
 
   Widget p2pVideoQualityPreset(BuildContext context) {
-    final current = bind.mainP2pGetVideoQualityPreset();
-    void onChanged(String value) {
-      bind.mainP2pSetVideoQualityPreset(preset: value);
+    final current = bind.mainP2PGetVideoQualityPreset();
+    void onChanged(dynamic value) {
+      if (value is! String) return;
+      bind.mainP2PSetVideoQualityPreset(preset: value);
       setState(() {});
     }
 
