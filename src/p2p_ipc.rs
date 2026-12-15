@@ -1065,13 +1065,9 @@ mod win_pipes {
     }
 
     async fn run_pipe_accept_loop(pipe_name: &'static str, sddl: &'static str, is_admin: bool) {
-        let mut first = true;
         let mut server = loop {
-            match create_secured_pipe_server(pipe_name, sddl, first) {
-                Ok(s) => {
-                    first = false;
-                    break s;
-                }
+            match create_secured_pipe_server(pipe_name, sddl, true) {
+                Ok(s) => break s,
                 Err(e) => {
                     log::error!("创建命名管道 {} 失败，3 秒后重试: {}", pipe_name, e);
                     tokio::time::sleep(Duration::from_secs(3)).await;

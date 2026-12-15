@@ -736,10 +736,11 @@ pub fn core_main() -> Option<CoreMainAction> {
             return None;
         }
     }
-    // 主 GUI 窗口启动时异步预热嵌入式 P2P 引擎，使点击远控时无需等待锚点握手即可秒连
-    if args.is_empty() {
+    // 便携版主 GUI 窗口启动时异步预热嵌入式 P2P 引擎；Windows 安装版统一由 LocalSystem 系统服务单引擎常驻，GUI 严禁本地拉起
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if args.is_empty() && !crate::p2p_bridge::is_service_managed_gui_mode() {
         std::thread::spawn(|| {
-            crate::p2p_bridge::ensure_started(false);
+            crate::p2p_bridge::ensure_started_local(false);
         });
     }
     //_async_logger_holder.map(|x| x.flush());
