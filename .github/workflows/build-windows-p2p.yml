@@ -27,6 +27,7 @@ env:
   LLVM_VERSION: "15.0.6"
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   RUSTDESK_ENGINE_SHA256: "ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e"
+  RUSTDESK_P2P_RELEASE_VERSION: "1.5.3-p2p.6"
 
 jobs:
   # 仅生成 Windows x64（Flutter 3.24.5）所需的 flutter-rust-bridge 桥接文件，兼容 SHA-256 仓库
@@ -315,7 +316,15 @@ jobs:
 
       - name: Build RustDesk Windows x64 and bundle verified P2P DLL & official assets
         shell: pwsh
+        env:
+          RUSTDESK_P2P_RELEASE_VERSION: ${{ env.RUSTDESK_P2P_RELEASE_VERSION }}
+          RUSTDESK_P2P_UPDATE_PUBKEY_HEX: ${{ vars.UPDATE_ED25519_PUBLIC_KEY }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:RUSTDESK_P2P_UPDATE_PUBKEY_HEX)) {
+            Write-Host "::notice::未配置仓库变量 UPDATE_ED25519_PUBLIC_KEY，本构建启用安全过渡模式（仅官方 GitHub 校验 + 显式 UAC 确认更新）。"
+          } else {
+            Write-Host "已注入编译期 Ed25519 更新验签公钥（len=$($env:RUSTDESK_P2P_UPDATE_PUBKEY_HEX.Trim().Length) hex chars）。"
+          }
           python .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
           if ($LASTEXITCODE -ne 0) { throw "RustDesk 客户端构建失败" }
           Move-Item ./flutter/build/windows/x64/runner/Release ./rustdesk-out
@@ -396,8 +405,11 @@ jobs:
           }
           Write-Host "全部界面 SVG 图标与官方功能组件完整性校验通过！"
 
-      - name: Run RustDesk core unit tests (including video_qos & p2p_bridge)
+      - name: Run RustDesk core unit tests (including video_qos, p2p_bridge & p2p_updater)
         shell: bash
+        env:
+          RUSTDESK_P2P_RELEASE_VERSION: ${{ env.RUSTDESK_P2P_RELEASE_VERSION }}
+          RUSTDESK_P2P_UPDATE_PUBKEY_HEX: ${{ vars.UPDATE_ED25519_PUBLIC_KEY }}
         run: |
           FEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec --vram --print-features)
           cargo test --locked --release --lib --features "$FEATURES" -- --test-threads=1
@@ -413,8 +425,8 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($buildDate)) {
             $buildDate = (Get-Date -Format "yyyy-MM-dd HH:mm")
           }
-          Write-Host "已获取 RustDesk BUILD_DATE=$buildDate"
-          & $iscc "/DMyBuildDate=$buildDate" ".\installer\rustdesk-p2p.iss"
+          Write-Host "已获取 RustDesk BUILD_DATE=$buildDate, VERSION=${{ env.RUSTDESK_P2P_RELEASE_VERSION }}"
+          & $iscc "/DMyBuildDate=$buildDate" "/DMyAppVersion=${{ env.RUSTDESK_P2P_RELEASE_VERSION }}" ".\installer\rustdesk-p2p.iss"
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup 打包失败" }
           $expectedExe = ".\dist-installer\RustDesk-P2P-1.5.3-x64-Setup.exe"
           if (-not (Test-Path $expectedExe)) {

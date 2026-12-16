@@ -14,7 +14,9 @@
 ;      `config\p2p_config.json`（交由系统服务首次启动时自动加密迁移至 DPAPI 并销毁明文）。
 
 #define MyAppName "RustDesk P2P 增强版"
-#define MyAppVersion "1.5.3-p2p.5"
+#ifndef MyAppVersion
+  #define MyAppVersion "1.5.3-p2p.6"
+#endif
 #define MyAppPublisher "RustDesk P2P 社区优化版"
 #define MyAppExeName "RustDesk.exe"
 #define ProductMarker ".rustdesk-p2p-app.marker"
@@ -77,6 +79,8 @@ Type: files; Name: "{app}\config\p2p_profiles.json"
 Type: files; Name: "{app}\config\p2p_profiles.json.tmp.*"
 Type: files; Name: "{app}\config\p2p_secrets.dpapi"
 Type: files; Name: "{app}\config\p2p_secrets.dpapi.tmp.*"
+Type: files; Name: "{app}\config\p2p_update_config.json"
+Type: files; Name: "{app}\config\p2p_update_config.json.tmp.*"
 Type: dirifempty; Name: "{app}\config"
 
 [Code]

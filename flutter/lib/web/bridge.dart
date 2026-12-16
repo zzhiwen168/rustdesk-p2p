@@ -2112,5 +2112,30 @@ class RustdeskImpl {
     return 'standard';
   }
 
+  Future<String> mainP2PGetUpdateStateJson({dynamic hint}) {
+    return Future.value(
+        '{"stage":"up_to_date","current_version":"1.5.3","mode":"web"}');
+  }
+
+  Future<String> mainP2PCheckUpdateNow({dynamic hint}) {
+    return Future.value(
+        '{"stage":"up_to_date","current_version":"1.5.3","mode":"web"}');
+  }
+
+  Future<String> mainP2PDownloadUpdateNow({dynamic hint}) {
+    return Future.value(
+        '{"stage":"error","last_error":"Web 版不支持桌面自动更新"}');
+  }
+
+  Future<String> mainP2PApplyUpdateNow(
+      {required bool forceRetry, dynamic hint}) {
+    return Future.value('{"ok":false,"error":"Web 版不支持桌面自动更新"}');
+  }
+
+  Future<String> mainP2PSaveUpdateSettings(
+      {required String settingsJson, dynamic hint}) {
+    return Future.value('{"ok":false,"error":"Web 版不支持更新设置"}');
+  }
+
   void dispose() {}
 }

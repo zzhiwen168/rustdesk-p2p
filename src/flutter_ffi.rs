@@ -3130,6 +3130,63 @@ pub fn main_p2p_set_video_quality_preset(preset: String) -> SyncReturn<String> {
     SyncReturn(parsed.as_str().to_owned())
 }
 
+pub fn main_p2p_get_update_state_json() -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        crate::p2p_ipc::get_update_state_json_sync()
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        r#"{"stage":"up_to_date","current_version":"1.5.3","mode":"mobile"}"#.to_owned()
+    }
+}
+
+pub fn main_p2p_check_update_now() -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        crate::p2p_ipc::check_update_now_sync()
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        r#"{"stage":"up_to_date","current_version":"1.5.3","mode":"mobile"}"#.to_owned()
+    }
+}
+
+pub fn main_p2p_download_update_now() -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        crate::p2p_ipc::download_update_now_sync()
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        r#"{"stage":"error","last_error":"当前平台不支持桌面无痛更新"}"#.to_owned()
+    }
+}
+
+pub fn main_p2p_apply_update_now(force_retry: bool) -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        crate::p2p_ipc::apply_update_now_sync(force_retry)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = force_retry;
+        r#"{"ok":false,"error":"当前平台不支持桌面无痛更新"}"#.to_owned()
+    }
+}
+
+pub fn main_p2p_save_update_settings(settings_json: String) -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        crate::p2p_ipc::save_update_settings_sync(&settings_json)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = settings_json;
+        r#"{"ok":false,"error":"当前平台不支持桌面更新设置"}"#.to_owned()
+    }
+}
+
 #[cfg(target_os = "android")]
 pub mod server_side {
     use hbb_common::{config, log};

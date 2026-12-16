@@ -42,7 +42,28 @@ use crate::{
     p2p_config::{
         self, EgressPolicy, P2pProfile, P2pProfileUpsert, P2pProfilesStore, RoutingSecurityMode,
     },
+    p2p_updater::{self, P2pUpdateSettingsInput},
 };
+
+/// 当前经由服务/本地零回环数据管道活跃传输中的 P2P 隧道计数（供空闲自动更新精准避开活跃出站会话）
+static ACTIVE_P2P_TUNNELS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn active_p2p_tunnels() -> usize {
+    ACTIVE_P2P_TUNNELS.load(Ordering::Acquire)
+}
+
+struct ActiveTunnelGuard;
+impl ActiveTunnelGuard {
+    fn acquire() -> Self {
+        ACTIVE_P2P_TUNNELS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for ActiveTunnelGuard {
+    fn drop(&mut self) {
+        ACTIVE_P2P_TUNNELS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 const MAX_IPC_FRAME_BYTES: usize = 256 * 1024;
 const STREAM_CHUNK_BYTES: usize = 128 * 1024;
@@ -128,6 +149,13 @@ enum AdminRequest {
         active_profile_id: Option<Option<String>>,
     },
     ReloadNow,
+    UpdateSetSettings {
+        settings: P2pUpdateSettingsInput,
+    },
+    UpdateApplyNow {
+        #[serde(default)]
+        force_retry: bool,
+    },
 }
 
 /// 管理管道响应
@@ -147,6 +175,13 @@ enum DataRequest {
     Dashboard,
     PeerState { peer_id: String },
     Dial { peer_id: String },
+    GetUpdateState,
+    UpdateCheck,
+    UpdateDownload,
+    UpdateApplySigned {
+        #[serde(default)]
+        force_retry: bool,
+    },
 }
 
 /// 普通会话数据/状态管道控制帧响应
@@ -625,12 +660,55 @@ mod win_pipes {
         Ok(pid)
     }
 
-    fn verify_data_pipe_peer(server: &NamedPipeServer) -> Result<u32, String> {
+    fn is_trusted_system_updater_pid(pid: u32) -> bool {
+        if !process_is_system(pid) {
+            return false;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn QueryFullProcessImageNameW(
+                h_process: *mut c_void,
+                dw_flags: u32,
+                lp_exe_name: *mut u16,
+                lpdw_size: *mut u32,
+            ) -> i32;
+        }
+        let proc_h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if proc_h.is_null() {
+            return false;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(proc_h, 0, buf.as_mut_ptr(), &mut len) };
+        unsafe {
+            CloseHandle(proc_h);
+        }
+        if ok == 0 || len == 0 {
+            return false;
+        }
+        let actual = String::from_utf16_lossy(&buf[..len as usize]);
+        let expected_base = std::env::var_os("ProgramData")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+        let expected = expected_base
+            .join("RustDesk-P2P-Updater")
+            .join("runner")
+            .join("RustDeskP2PUpdater.exe");
+        actual.eq_ignore_ascii_case(&expected.to_string_lossy())
+    }
+
+    fn verify_data_pipe_peer(server: &NamedPipeServer) -> Result<(u32, bool), String> {
         let pid = peer_pid_of_server(server).ok_or_else(|| "无法获取数据管道对端 PID".to_owned())?;
-        crate::ipc::ensure_peer_executable_matches_current_by_pid_opt(Some(pid), "_p2p_data")
-            .map_err(|e| format!("数据管道拒绝非本程序客户端 (pid={pid}): {e}"))?;
+        if crate::ipc::ensure_peer_executable_matches_current_by_pid_opt(Some(pid), "_p2p_data")
+            .is_err()
+        {
+            if is_trusted_system_updater_pid(pid) {
+                return Ok((pid, true));
+            }
+            return Err(format!("数据管道拒绝非本程序客户端 (pid={pid})"));
+        }
         if process_is_system(pid) {
-            return Ok(pid);
+            return Ok((pid, false));
         }
         let mut peer_session = 0u32;
         let got_sess = unsafe { ProcessIdToSessionId(pid, &mut peer_session) } != 0;
@@ -640,7 +718,7 @@ mod win_pipes {
                 "数据管道拒绝非当前活动控制台会话客户端 (pid={pid}, peer_session={peer_session}, active_session={active_session})"
             ));
         }
-        Ok(pid)
+        Ok((pid, false))
     }
 
     fn sid_to_string(sid: PSID) -> Result<String, String> {
@@ -889,14 +967,45 @@ mod win_pipes {
                     dashboard_json: Some(p2p_bridge::build_local_dashboard_json()),
                 }
             }
+            AdminRequest::UpdateSetSettings { settings } => {
+                match p2p_updater::apply_update_settings(settings, sys_only) {
+                    Ok(snap) => AdminResponse {
+                        ok: true,
+                        error: None,
+                        dashboard_json: serde_json::to_string(&snap).ok(),
+                    },
+                    Err(e) => AdminResponse {
+                        ok: false,
+                        error: Some(e),
+                        dashboard_json: Some(p2p_updater::get_local_update_state_json()),
+                    },
+                }
+            }
+            AdminRequest::UpdateApplyNow { force_retry } => {
+                match p2p_updater::trigger_apply_staged_update(force_retry) {
+                    Ok(snap) => AdminResponse {
+                        ok: true,
+                        error: None,
+                        dashboard_json: serde_json::to_string(&snap).ok(),
+                    },
+                    Err(e) => AdminResponse {
+                        ok: false,
+                        error: Some(e),
+                        dashboard_json: Some(p2p_updater::get_local_update_state_json()),
+                    },
+                }
+            }
         }
     }
 
     async fn handle_data_connection(mut server: NamedPipeServer) {
-        if let Err(err) = verify_data_pipe_peer(&server) {
-            log::warn!("{}", err);
-            return;
-        }
+        let (_peer_pid, updater_probe_only) = match verify_data_pipe_peer(&server) {
+            Ok(v) => v,
+            Err(err) => {
+                log::warn!("{}", err);
+                return;
+            }
+        };
         let req_bytes = match tokio::time::timeout(PIPE_IO_TIMEOUT, read_frame(&mut server)).await {
             Ok(Ok(b)) => b,
             Ok(Err(e)) => {
@@ -925,6 +1034,21 @@ mod win_pipes {
                 return;
             }
         };
+
+        if updater_probe_only && !matches!(req, DataRequest::GetUpdateState) {
+            let resp = DataResponse {
+                ok: false,
+                error: Some("独立更新助手仅允许执行只读健康状态探测".to_owned()),
+                dashboard_json: None,
+                peer_state: 0,
+                is_warm: false,
+                routing_mode: None,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&resp) {
+                let _ = write_frame(&mut server, &bytes).await;
+            }
+            return;
+        }
 
         match req {
             DataRequest::Dashboard => {
@@ -1013,6 +1137,7 @@ mod win_pipes {
                             return;
                         }
                         // 控制帧应答完毕后，本条 NamedPipeServer 原地切换为全双工零回环原始字节流
+                        let _tunnel_guard = ActiveTunnelGuard::acquire();
                         pump_local_handle_with_async_io(handle, server).await;
                     }
                     Ok(Err(err)) => {
@@ -1043,10 +1168,115 @@ mod win_pipes {
                     }
                 }
             }
+            DataRequest::GetUpdateState => {
+                let json = tokio::task::spawn_blocking(p2p_updater::get_local_update_state_json)
+                    .await
+                    .unwrap_or_else(|_| "{}".to_owned());
+                let resp = DataResponse {
+                    ok: true,
+                    error: None,
+                    dashboard_json: Some(json),
+                    peer_state: 0,
+                    is_warm: false,
+                    routing_mode: None,
+                };
+                if let Ok(bytes) = serde_json::to_vec(&resp) {
+                    let _ =
+                        tokio::time::timeout(PIPE_IO_TIMEOUT, write_frame(&mut server, &bytes))
+                            .await;
+                }
+            }
+            DataRequest::UpdateCheck => {
+                let res = tokio::task::spawn_blocking(p2p_updater::check_for_updates_now).await;
+                let resp = match res {
+                    Ok(Ok(snap)) => DataResponse {
+                        ok: true,
+                        error: None,
+                        dashboard_json: serde_json::to_string(&snap).ok(),
+                        peer_state: 0,
+                        is_warm: false,
+                        routing_mode: None,
+                    },
+                    Ok(Err(e)) => DataResponse {
+                        ok: false,
+                        error: Some(e),
+                        dashboard_json: Some(p2p_updater::get_local_update_state_json()),
+                        peer_state: 0,
+                        is_warm: false,
+                        routing_mode: None,
+                    },
+                    Err(e) => DataResponse {
+                        ok: false,
+                        error: Some(format!("检查更新任务异常: {e}")),
+                        dashboard_json: None,
+                        peer_state: 0,
+                        is_warm: false,
+                        routing_mode: None,
+                    },
+                };
+                if let Ok(bytes) = serde_json::to_vec(&resp) {
+                    let _ =
+                        tokio::time::timeout(PIPE_IO_TIMEOUT, write_frame(&mut server, &bytes))
+                            .await;
+                }
+            }
+            DataRequest::UpdateDownload => {
+                let snap = p2p_updater::spawn_download_latest_update_async();
+                let resp = DataResponse {
+                    ok: true,
+                    error: None,
+                    dashboard_json: serde_json::to_string(&snap).ok(),
+                    peer_state: 0,
+                    is_warm: false,
+                    routing_mode: None,
+                };
+                if let Ok(bytes) = serde_json::to_vec(&resp) {
+                    let _ =
+                        tokio::time::timeout(PIPE_IO_TIMEOUT, write_frame(&mut server, &bytes))
+                            .await;
+                }
+            }
+            DataRequest::UpdateApplySigned { force_retry } => {
+                let res = tokio::task::spawn_blocking(move || {
+                    p2p_updater::trigger_apply_staged_update(force_retry)
+                })
+                .await;
+                let resp = match res {
+                    Ok(Ok(snap)) => DataResponse {
+                        ok: true,
+                        error: None,
+                        dashboard_json: serde_json::to_string(&snap).ok(),
+                        peer_state: 0,
+                        is_warm: false,
+                        routing_mode: None,
+                    },
+                    Ok(Err(e)) => DataResponse {
+                        ok: false,
+                        error: Some(e),
+                        dashboard_json: Some(p2p_updater::get_local_update_state_json()),
+                        peer_state: 0,
+                        is_warm: false,
+                        routing_mode: None,
+                    },
+                    Err(e) => DataResponse {
+                        ok: false,
+                        error: Some(format!("触发更新任务异常: {e}")),
+                        dashboard_json: None,
+                        peer_state: 0,
+                        is_warm: false,
+                        routing_mode: None,
+                    },
+                };
+                if let Ok(bytes) = serde_json::to_vec(&resp) {
+                    let _ =
+                        tokio::time::timeout(PIPE_IO_TIMEOUT, write_frame(&mut server, &bytes))
+                            .await;
+                }
+            }
         }
     }
 
-    /// 在系统服务进程内并行启动两条本地命名管道服务端（管理管道 + 会话数据/状态管道）
+    /// 在系统服务进程内并行启动两条本地命名管道服务端（管理管道 + 会话数据/状态管道）与自动更新守护
     pub fn spawn_service_pipe_servers() {
         if !p2p_bridge::is_service_owner_mode() {
             return;
@@ -1057,8 +1287,9 @@ mod win_pipes {
         tokio::spawn(async move {
             run_pipe_accept_loop(DATA_PIPE_NAME, DATA_PIPE_SDDL, false).await;
         });
+        p2p_updater::spawn_background_update_watcher();
         log::info!(
-            "已启动系统服务 P2P 双认证命名管道: admin={}, data={}",
+            "已启动系统服务 P2P 双认证命名管道与无痛自更新守护: admin={}, data={}",
             ADMIN_PIPE_NAME,
             DATA_PIPE_NAME
         );
@@ -1129,6 +1360,23 @@ mod win_pipes {
             return Err(resp.error.unwrap_or_else(|| "系统服务返回失败".to_owned()));
         }
         Ok(resp.dashboard_json.unwrap_or_else(|| "{}".to_owned()))
+    }
+
+    pub async fn send_data_update_request(
+        req: &DataRequest,
+        read_timeout: Duration,
+    ) -> Result<(bool, Option<String>, Option<String>), String> {
+        let mut client = connect_verified_service_pipe(DATA_PIPE_NAME).await?;
+        let req_bytes = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+        tokio::time::timeout(PIPE_IO_TIMEOUT, write_frame(&mut client, &req_bytes))
+            .await
+            .map_err(|_| "写入更新状态管道超时".to_owned())??;
+        let resp_bytes = tokio::time::timeout(read_timeout, read_frame(&mut client))
+            .await
+            .map_err(|_| "等待系统服务更新响应超时".to_owned())??;
+        let resp: DataResponse =
+            serde_json::from_slice(&resp_bytes).map_err(|e| format!("解析更新响应失败: {e}"))?;
+        Ok((resp.ok, resp.error, resp.dashboard_json))
     }
 
     pub async fn query_service_peer_state(peer_id: &str) -> Result<P2pPeerQueryResult, String> {
@@ -1307,6 +1555,7 @@ pub async fn dial_peer_zero_loopback(peer_id: &str) -> Result<(Stream, i32), Str
 
     let (app_side, pump_side) = tokio::io::duplex(256 * 1024);
     tokio::spawn(async move {
+        let _tunnel_guard = ActiveTunnelGuard::acquire();
         pump_local_handle_with_async_io(handle, pump_side).await;
     });
     let virtual_addr = SocketAddr::from(([10, 144, 0, 1], 21118));
@@ -1366,6 +1615,400 @@ pub fn portable_apply_action_json(action_json: &str) -> Result<String, String> {
                 return Err(err);
             }
             Ok(p2p_bridge::build_local_dashboard_json())
+        }
+        AdminRequest::UpdateSetSettings { settings } => {
+            let snap = p2p_updater::apply_update_settings(settings, false)?;
+            serde_json::to_string(&snap).map_err(|e| e.to_string())
+        }
+        AdminRequest::UpdateApplyNow { force_retry } => {
+            let snap = p2p_updater::trigger_apply_staged_update(force_retry)?;
+            serde_json::to_string(&snap).map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// 供独立更新助手在升级后做真健康探测：通过 Data Pipe 询问新版服务当前版本号与健康状态
+pub fn query_service_update_state_json_sync() -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("初始化运行时失败: {e}"))?;
+        let (ok, err, json) = rt.block_on(win_pipes::send_data_update_request(
+            &DataRequest::GetUpdateState,
+            PIPE_IO_TIMEOUT,
+        ))?;
+        if ok {
+            Ok(json.unwrap_or_else(|| "{}".to_owned()))
+        } else {
+            Err(err.unwrap_or_else(|| "服务查询更新状态失败".to_owned()))
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(p2p_updater::get_local_update_state_json())
+    }
+}
+
+/// 供 Flutter UI 轮询最新更新状态 JSON（安装版走服务管道，便携版读本进程）
+pub fn get_update_state_json_sync() -> String {
+    if p2p_bridge::is_service_managed_gui_mode() {
+        #[cfg(target_os = "windows")]
+        if let Ok(json) = query_service_update_state_json_sync() {
+            return json;
+        }
+    }
+    p2p_updater::get_local_update_state_json()
+}
+
+/// 立即执行检查更新（返回最新状态 JSON）
+pub fn check_update_now_sync() -> String {
+    if p2p_bridge::is_service_managed_gui_mode() {
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                match rt.block_on(win_pipes::send_data_update_request(
+                    &DataRequest::UpdateCheck,
+                    Duration::from_secs(40),
+                )) {
+                    Ok((true, _, Some(json))) => return json,
+                    Ok((false, err, Some(json))) => {
+                        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&json) {
+                            if let Some(e) = err {
+                                v["last_error"] = serde_json::json!(e);
+                            }
+                            return v.to_string();
+                        }
+                    }
+                    Ok((_, err, None)) => {
+                        return serde_json::json!({
+                            "stage": "error",
+                            "last_error": err.unwrap_or_else(|| "检查更新失败".to_owned()),
+                            "current_version": p2p_updater::CURRENT_P2P_VERSION,
+                        })
+                        .to_string();
+                    }
+                    Err(e) => {
+                        return serde_json::json!({
+                            "stage": "error",
+                            "last_error": format!("连接系统服务检查更新失败: {}", e),
+                            "current_version": p2p_updater::CURRENT_P2P_VERSION,
+                        })
+                        .to_string();
+                    }
+                }
+            }
+        }
+    }
+    match p2p_updater::check_for_updates_now() {
+        Ok(snap) => serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned()),
+        Err(_) => p2p_updater::get_local_update_state_json(),
+    }
+}
+
+/// 触发后台下载并校验最新更新包（立即返回，由 UI 定时轮询下载进度）
+pub fn download_update_now_sync() -> String {
+    if p2p_bridge::is_service_managed_gui_mode() {
+        #[cfg(target_os = "windows")]
+        {
+            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => match rt.block_on(win_pipes::send_data_update_request(
+                    &DataRequest::UpdateDownload,
+                    PIPE_IO_TIMEOUT,
+                )) {
+                    Ok((true, _, Some(json))) => return json,
+                    Ok((false, err, Some(json))) => {
+                        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&json) {
+                            v["stage"] = serde_json::json!("error");
+                            v["last_error"] = serde_json::json!(
+                                err.unwrap_or_else(|| "系统服务发起下载失败".to_owned())
+                            );
+                            return v.to_string();
+                        }
+                        return serde_json::json!({
+                            "stage": "error",
+                            "last_error": err.unwrap_or_else(|| "系统服务发起下载失败".to_owned()),
+                            "current_version": p2p_updater::CURRENT_P2P_VERSION,
+                        })
+                        .to_string();
+                    }
+                    Ok((_, err, None)) => {
+                        return serde_json::json!({
+                            "stage": "error",
+                            "last_error": err.unwrap_or_else(|| "系统服务未返回下载状态".to_owned()),
+                            "current_version": p2p_updater::CURRENT_P2P_VERSION,
+                        })
+                        .to_string();
+                    }
+                    Err(e) => {
+                        return serde_json::json!({
+                            "stage": "error",
+                            "last_error": format!("连接系统服务发起下载失败: {}", e),
+                            "current_version": p2p_updater::CURRENT_P2P_VERSION,
+                        })
+                        .to_string();
+                    }
+                },
+                Err(e) => {
+                    return serde_json::json!({
+                        "stage": "error",
+                        "last_error": format!("初始化下载请求运行时失败: {}", e),
+                        "current_version": p2p_updater::CURRENT_P2P_VERSION,
+                    })
+                    .to_string();
+                }
+            }
+        }
+    }
+    let snap = p2p_updater::spawn_download_latest_update_async();
+    serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned())
+}
+
+/// 触发立即无痛安装：
+/// - 安装版且已内置 Ed25519 公钥并验签通过：经服务管道由 LocalSystem 零弹窗启动独立 RustDeskP2PUpdater.exe + 自动回滚看门狗；
+/// - 安装版且尚未配置 Ed25519 公钥的冷启动过渡期：本地校验官方 SHA-256 后经显式 UAC 管理员提权确认静默安装（严禁 LocalSystem 无签执行）；
+/// - 便携版：拉起独立更新助手执行纯 Rust tar.zst 校验替换并重启。
+pub fn apply_update_now_sync(force_retry: bool) -> String {
+    if p2p_bridge::is_service_managed_gui_mode() {
+        #[cfg(target_os = "windows")]
+        {
+            if p2p_updater::embedded_ed25519_pubkey().is_some() {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    match rt.block_on(win_pipes::send_data_update_request(
+                        &DataRequest::UpdateApplySigned { force_retry },
+                        Duration::from_secs(15),
+                    )) {
+                        Ok((true, _, json)) => {
+                            return serde_json::json!({
+                                "ok": true,
+                                "message": "已启动无痛静默更新与防失联看门狗，预计 10–20 秒后服务自动恢复。",
+                                "state": json.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()),
+                            })
+                            .to_string();
+                        }
+                        Ok((false, err, json)) => {
+                            return serde_json::json!({
+                                "ok": false,
+                                "error": err.unwrap_or_else(|| "启动无痛更新失败".to_owned()),
+                                "state": json.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()),
+                            })
+                            .to_string();
+                        }
+                        Err(e) => {
+                            return serde_json::json!({ "ok": false, "error": e }).to_string();
+                        }
+                    }
+                }
+            } else {
+                // 冷启动过渡期：从系统服务管道读取真实已校验的官方 SHA-256 暂存包，由用户 UAC 显式确认启动静默安装
+                let state_json = match query_service_update_state_json_sync() {
+                    Ok(j) => j,
+                    Err(e) => {
+                        return serde_json::json!({
+                            "ok": false,
+                            "error": format!("连接系统服务读取更新包状态失败: {}", e)
+                        })
+                        .to_string();
+                    }
+                };
+                let snap: p2p_updater::P2pUpdateStateSnapshot =
+                    match serde_json::from_str(&state_json) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return serde_json::json!({
+                                "ok": false,
+                                "error": format!("解析服务更新状态失败: {}", e)
+                            })
+                            .to_string();
+                        }
+                    };
+                if snap.stage == "downloading" {
+                    return serde_json::json!({
+                        "ok": false,
+                        "error": "更新包正在后台下载中，请等待下载进度达到 100% 后再点击安装"
+                    })
+                    .to_string();
+                }
+                if snap.stage != "ready_to_install" || snap.staged_file_path.is_none() {
+                    return serde_json::json!({
+                        "ok": false,
+                        "error": "请先点击「后台下载」并等待官方 SHA-256 校验完成后，再执行 UAC 静默更新"
+                    })
+                    .to_string();
+                }
+                return match p2p_updater::launch_uac_manual_verified_installer_from_snapshot(&snap) {
+                    Ok(msg) => serde_json::json!({ "ok": true, "message": msg }).to_string(),
+                    Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+                };
+            }
+        }
+    }
+    match p2p_updater::trigger_apply_staged_update(force_retry) {
+        Ok(snap) => serde_json::json!({
+            "ok": true,
+            "message": "已启动便携版独立更新助手，即将自动替换并重启新版。",
+            "state": snap,
+        })
+        .to_string(),
+        Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+    }
+}
+
+/// 保存更新设置（安装版走双向认证 Admin Pipe；若当前 GUI 非管理员则自动经一次性 UAC 提权子命令保存）
+pub fn save_update_settings_sync(settings_json: &str) -> String {
+    let settings: P2pUpdateSettingsInput = match serde_json::from_str(settings_json) {
+        Ok(s) => s,
+        Err(e) => {
+            return serde_json::json!({
+                "ok": false,
+                "error": format!("更新设置 JSON 无效: {e}")
+            })
+            .to_string();
+        }
+    };
+    if let Some(ref m) = settings.custom_mirror_base_url {
+        if let Err(e) = p2p_updater::validate_custom_mirror_url(m) {
+            return serde_json::json!({ "ok": false, "error": e }).to_string();
+        }
+        if !m.trim().is_empty() && p2p_updater::embedded_ed25519_pubkey().is_none() {
+            return serde_json::json!({
+                "ok": false,
+                "error": "安全门禁：当前构建尚未内置 Ed25519 验签公钥，禁止启用自定义镜像源；请先在仓库配置 UPDATE_ED25519_PUBLIC_KEY 重新构建。"
+            })
+            .to_string();
+        }
+    }
+    if settings.auto_install_on_idle && p2p_updater::embedded_ed25519_pubkey().is_none() {
+        return serde_json::json!({
+            "ok": false,
+            "error": "安全门禁：空闲自动静默升级必须依赖内置 Ed25519 签名验证，当前构建尚未配置公钥。"
+        })
+        .to_string();
+    }
+
+    if p2p_bridge::is_service_managed_gui_mode() {
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                if let Ok(resp) = rt.block_on(win_pipes::send_admin_request(
+                    &AdminRequest::UpdateSetSettings {
+                        settings: settings.clone(),
+                    },
+                )) {
+                    if resp.ok {
+                        return serde_json::json!({
+                            "ok": true,
+                            "state": resp.dashboard_json.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()),
+                        })
+                        .to_string();
+                    }
+                    return serde_json::json!({
+                        "ok": false,
+                        "error": resp.error.unwrap_or_else(|| "保存更新设置失败".to_owned())
+                    })
+                    .to_string();
+                }
+            }
+            let mirror_arg = settings
+                .custom_mirror_base_url
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("");
+            let cli_args = format!(
+                "--p2p-save-update-settings --auto-check {} --auto-idle {} --mirror \"{}\"",
+                if settings.auto_check_enabled { 1 } else { 0 },
+                if settings.auto_install_on_idle { 1 } else { 0 },
+                mirror_arg.replace('"', "")
+            );
+            let expected_mirror = settings
+                .custom_mirror_base_url
+                .as_deref()
+                .and_then(|s| p2p_updater::validate_custom_mirror_url(s).ok().flatten());
+            return match crate::platform::windows::elevate(&cli_args) {
+                Ok(true) => {
+                    // elevate() 底层异步返回，轮询系统服务最多 5 秒确认新策略已真正落盘生效，避免竞态与吞错
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while std::time::Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(200));
+                        if let Ok(raw) = query_service_update_state_json_sync() {
+                            if let Ok(snap) =
+                                serde_json::from_str::<p2p_updater::P2pUpdateStateSnapshot>(&raw)
+                            {
+                                if snap.auto_check_enabled == settings.auto_check_enabled
+                                    && snap.auto_install_on_idle == settings.auto_install_on_idle
+                                    && snap.custom_mirror_base_url == expected_mirror
+                                {
+                                    return serde_json::json!({
+                                        "ok": true,
+                                        "state": snap,
+                                    })
+                                    .to_string();
+                                }
+                            }
+                        }
+                    }
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "提权进程已启动，但在 5 秒内未检测到系统服务应用新更新策略，请确认 RustDesk 系统服务运行正常后重试"
+                    })
+                    .to_string()
+                }
+                Ok(false) => serde_json::json!({
+                    "ok": false,
+                    "error": "已取消管理员 UAC 授权，更新设置未修改"
+                })
+                .to_string(),
+                Err(e) => serde_json::json!({
+                    "ok": false,
+                    "error": format!("拉起管理员 UAC 保存更新设置失败: {e}")
+                })
+                .to_string(),
+            };
+        }
+    }
+
+    match p2p_updater::apply_update_settings(settings, false) {
+        Ok(snap) => serde_json::json!({ "ok": true, "state": snap }).to_string(),
+        Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+    }
+}
+
+/// 提权一次性子命令入口：`RustDesk.exe --p2p-save-update-settings ...`
+#[cfg(target_os = "windows")]
+pub fn run_elevated_save_update_settings_cli(args: &[String]) {
+    let mut auto_check = true;
+    let mut auto_idle = false;
+    let mut mirror: Option<String> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--auto-check" if i + 1 < args.len() => {
+                auto_check = args[i + 1] != "0";
+                i += 2;
+            }
+            "--auto-idle" if i + 1 < args.len() => {
+                auto_idle = args[i + 1] == "1";
+                i += 2;
+            }
+            "--mirror" if i + 1 < args.len() => {
+                let v = args[i + 1].trim();
+                mirror = if v.is_empty() { None } else { Some(v.to_owned()) };
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let settings = P2pUpdateSettingsInput {
+        auto_check_enabled: auto_check,
+        auto_install_on_idle: auto_idle,
+        custom_mirror_base_url: mirror,
+    };
+    if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        if let Err(err) = rt.block_on(win_pipes::send_admin_request(&AdminRequest::UpdateSetSettings {
+            settings,
+        })) {
+            log::error!("提权保存 P2P 更新设置失败: {}", err);
         }
     }
 }

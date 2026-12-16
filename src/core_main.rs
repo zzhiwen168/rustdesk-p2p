@@ -322,6 +322,18 @@ pub fn core_main() -> Option<CoreMainAction> {
                 #[cfg(windows)]
                 crate::p2p_ipc::run_p2p_admin_dialog();
                 return None;
+            } else if args[0] == "--p2p-apply-update" {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                crate::p2p_updater::run_apply_update_cli(&args);
+                return None;
+            } else if args[0] == "--p2p-apply-portable-update" {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                crate::p2p_updater::run_apply_portable_update_cli(&args);
+                return None;
+            } else if args[0] == "--p2p-save-update-settings" {
+                #[cfg(windows)]
+                crate::p2p_ipc::run_elevated_save_update_settings_cli(&args);
+                return None;
             } else if args[0] == "--install-idd" {
                 #[cfg(windows)]
                 if crate::virtual_display_manager::is_virtual_display_supported() {
@@ -736,12 +748,14 @@ pub fn core_main() -> Option<CoreMainAction> {
             return None;
         }
     }
-    // 便携版主 GUI 窗口启动时异步预热嵌入式 P2P 引擎；Windows 安装版统一由 LocalSystem 系统服务单引擎常驻，GUI 严禁本地拉起
+    // 便携版主 GUI 窗口启动时异步预热嵌入式 P2P 引擎并启动后台版本检测；
+    // Windows 安装版统一由 LocalSystem 系统服务单引擎常驻与后台检查，GUI 严禁本地拉起
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if args.is_empty() && !crate::p2p_bridge::is_service_managed_gui_mode() {
         std::thread::spawn(|| {
             crate::p2p_bridge::ensure_started_local(false);
         });
+        crate::p2p_updater::spawn_background_update_watcher();
     }
     //_async_logger_holder.map(|x| x.flush());
     #[cfg(feature = "flutter")]
