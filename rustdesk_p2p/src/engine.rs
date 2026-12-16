@@ -106,7 +106,7 @@ pub struct P2pConfig {
     pub anchor_peers: Vec<String>,
     pub network_name: String,
     pub network_secret: String,
-    #[serde(default)]
+    #[serde(default, alias = "physical_nic_name")]
     pub preferred_physical_nic: Option<String>,
     /// V2 普适三态出口策略（未显式设置时：若旧字段 `bypass_tun_proxy=true` 则映射为 `BypassLocalProxyTun`，否则默认 `SystemDefault`）
     #[serde(default)]

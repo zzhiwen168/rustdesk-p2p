@@ -582,7 +582,16 @@ impl Client {
                     false,
                 ));
             }
-            query.service_available && query.peer_state > 0
+            let eligible = query.service_available && query.peer_state > 0;
+            log::info!(
+                "SmartHybrid P2P 预检: peer={}, service_available={}, peer_state={}, is_warm={}, easytier_eligible={}",
+                peer,
+                query.service_available,
+                query.peer_state,
+                query.is_warm,
+                eligible
+            );
+            eligible
         } else {
             false
         };
@@ -685,7 +694,7 @@ impl Client {
             false,
         )
         .boxed();
-        if has_webrtc_offerer {
+        if has_webrtc_offerer || easytier_eligible {
             return race_transports_prefer_webrtc(
                 preferred_fut,
                 vec![fallback_fut],
@@ -1230,9 +1239,9 @@ impl Client {
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                        if easytier_eligible && !interface.is_force_relay() {
+                        let easytier_fut = if easytier_eligible && !interface.is_force_relay() {
                             let peer_et = peer.clone();
-                            connect_futures.push(
+                            Some(
                                 async move {
                                     let (stream, st) =
                                         crate::p2p_ipc::dial_peer_zero_loopback(&peer_et)
@@ -1246,8 +1255,17 @@ impl Client {
                                     Ok((stream, None, label, true))
                                 }
                                 .boxed(),
-                            );
-                        }
+                            )
+                        } else {
+                            None
+                        };
+                        #[cfg(any(target_os = "android", target_os = "ios"))]
+                        let easytier_fut: Option<
+                            BoxFuture<
+                                '_,
+                                ResultType<(Stream, Option<KcpStream>, &'static str, bool)>,
+                            >,
+                        > = None;
                         let fut = Self::create_relay(
                             &peer,
                             rr.uuid,
@@ -1287,6 +1305,9 @@ impl Client {
                                 Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed))
                             }
                             .boxed();
+                            if let Some(et_fut) = easytier_fut {
+                                connect_futures.push(et_fut);
+                            }
                             if interface.is_policy_relay() {
                                 // Relay-only WebRTC can use only TURN, so it has no P2P advantage
                                 // over the RustDesk relay. Take the first successful relay instead
@@ -1307,6 +1328,16 @@ impl Client {
                                 )
                                 .await
                             }
+                        } else if let Some(et_fut) = easytier_fut {
+                            // 即使对端未启用 WebRTC，在 SmartHybrid 下仍给予 EasyTier-P2P 优先窗口，
+                            // 防止 Clash/软路由透明代理 1ms 假 TCP 中继握手秒杀真实跨网 P2P 直连。
+                            race_transports_prefer_webrtc(
+                                et_fut,
+                                connect_futures,
+                                Self::relay_fallback_delay_ms(),
+                                |result| result.3,
+                            )
+                            .await
                         } else {
                             // Run all connection attempts concurrently, take the first success.
                             select_ok(connect_futures).await.map(|r| r.0)

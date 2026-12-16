@@ -1045,13 +1045,22 @@ fn migrate_legacy_plain_config_locked(
         profile_id,
         &uuid::Uuid::new_v4().simple().to_string()[..12]
     );
+    let migrated_egress = if val
+        .get("bypass_tun_proxy")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+    {
+        EgressPolicy::BypassLocalProxyTun
+    } else {
+        EgressPolicy::SystemDefault
+    };
     let profile = P2pProfile {
         id: profile_id.clone(),
         name: "已迁移的旧版配置（建议轮换密钥）".to_owned(),
         anchors,
         network_name: net_name.to_owned(),
         default_protocol: "udp".to_owned(),
-        egress_policy: EgressPolicy::SystemDefault,
+        egress_policy: migrated_egress,
         physical_nic_name: None,
         routing_mode: RoutingSecurityMode::SmartHybrid,
         dataplane_tcp_buffer_kib: DEFAULT_DATAPLANE_TCP_BUFFER_KIB,

@@ -1087,7 +1087,7 @@ pub fn sync_or_reload_local_engine(host_bridge_port: Option<u16>) -> Result<bool
         "network_name": resolved.profile.network_name,
         "network_secret": resolved.network_secret,
         "egress_policy": resolved.profile.egress_policy.as_engine_str(),
-        "physical_nic_name": resolved.profile.physical_nic_name,
+        "preferred_physical_nic": resolved.profile.physical_nic_name,
         "default_protocol": resolved.profile.default_protocol,
         "enable_udp_fec": resolved.profile.enable_udp_fec,
         "dataplane_tcp_buffer_bytes": (resolved.profile.dataplane_tcp_buffer_kib as usize) * 1024,

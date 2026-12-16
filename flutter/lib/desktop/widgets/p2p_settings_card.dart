@@ -364,8 +364,20 @@ class _P2pSettingsCardState extends State<P2pSettingsCard> {
         (_data['engine_status'] as Map<String, dynamic>?) ?? {};
     final running = engineStatus['running'] == true;
     final peers = (engineStatus['peers'] as List?) ?? [];
-    final p2pCount =
-        peers.where((p) => p is Map && p['is_p2p'] == true).length;
+    final p2pCount = peers
+        .where((p) =>
+            p is Map && (p['is_p2p_direct'] == true || p['is_p2p'] == true))
+        .length;
+    final virtualIp = (engineStatus['local_virtual_ip'] ??
+            engineStatus['virtual_ip'] ??
+            '')
+        .toString();
+    final nicObj = engineStatus['physical_nic'];
+    final physicalNicText = nicObj is Map
+        ? '${nicObj['name'] ?? '未知网卡'}${nicObj['ipv4'] != null && nicObj['ipv4'].toString().isNotEmpty ? ' (${nicObj['ipv4']})' : ''}'
+        : (nicObj?.toString().isNotEmpty == true
+            ? nicObj.toString()
+            : '系统默认');
     final lastErr = _data['last_reload_error']?.toString();
     final serviceErr = _data['service_error']?.toString();
 
@@ -454,7 +466,7 @@ class _P2pSettingsCardState extends State<P2pSettingsCard> {
                   _buildKvRow(
                     '引擎状态',
                     running
-                        ? '运行中（虚拟 IP：${engineStatus['virtual_ip'] ?? '-'}，节点：${peers.length} / 直连 P2P：$p2pCount）'
+                        ? '运行中（虚拟 IP：${virtualIp.isNotEmpty ? virtualIp : '-'}，节点：${peers.length} / 直连 P2P：$p2pCount）'
                         : (enabled ? '待机 / 未启动（尚未配置或正在连接）' : '已关闭'),
                   ),
                   _buildKvRow(
@@ -480,7 +492,7 @@ class _P2pSettingsCardState extends State<P2pSettingsCard> {
                   if (running) ...[
                     _buildKvRow(
                       '网络探测',
-                      '物理出口：${engineStatus['physical_nic'] ?? '系统默认'}'
+                      '物理出口：$physicalNicText'
                           '${engineStatus['proxy_tun_detected'] != null ? ' | 检测到本机代理 TUN：${engineStatus['proxy_tun_detected']}' : ''}',
                     ),
                   ],
