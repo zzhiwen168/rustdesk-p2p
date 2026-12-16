@@ -55,9 +55,9 @@ type FnPeerState = unsafe extern "C" fn(*const c_char) -> c_int;
 type FnGetStatusJson = unsafe extern "C" fn() -> *const c_char;
 type FnGetLastError = unsafe extern "C" fn() -> *const c_char;
 type FnFreeString = unsafe extern "C" fn(*const c_char);
-type FnStreamOpen = unsafe extern "C" fn(*const c_char, *mut u64) -> c_int;
-type FnStreamRead = unsafe extern "C" fn(u64, *mut u8, usize, u32) -> isize;
-type FnStreamWrite = unsafe extern "C" fn(u64, *const u8, usize, u32) -> isize;
+type FnStreamOpen = unsafe extern "C" fn(*const c_char, u32, *mut u64) -> c_int;
+type FnStreamRead = unsafe extern "C" fn(u64, *mut u8, usize, u32, *mut usize) -> c_int;
+type FnStreamWrite = unsafe extern "C" fn(u64, *const u8, usize, u32, *mut usize) -> c_int;
 type FnStreamShutdown = unsafe extern "C" fn(u64) -> c_int;
 type FnStreamClose = unsafe extern "C" fn(u64) -> c_int;
 type FnListPhysicalNicsJson = unsafe extern "C" fn() -> *const c_char;
@@ -1262,7 +1262,9 @@ impl LocalP2pStreamHandle {
         let dll = load_dll(false).ok_or_else(|| "未能加载 rustdesk_p2p.dll".to_owned())?;
         let c_id = CString::new(peer_id.trim()).map_err(|_| "无效的 peer_id".to_owned())?;
         let mut handle: u64 = 0;
-        let rc = unsafe { (dll.stream_open)(c_id.as_ptr(), &mut handle) };
+        // 与 rustdesk_p2p/src/ffi.rs::rd_p2p_stream_open(peer_id, timeout_ms, out_stream_id) 严格一致
+        const STREAM_OPEN_TIMEOUT_MS: u32 = 8_000;
+        let rc = unsafe { (dll.stream_open)(c_id.as_ptr(), STREAM_OPEN_TIMEOUT_MS, &mut handle) };
         if rc == 0 && handle != 0 {
             Ok(Self { handle })
         } else {
@@ -1283,7 +1285,21 @@ impl LocalP2pStreamHandle {
         let Some(dll) = load_dll(false) else {
             return -2;
         };
-        unsafe { (dll.stream_read)(handle, buf.as_mut_ptr(), buf.len(), timeout_ms) }
+        let mut out_read: usize = 0;
+        let rc = unsafe {
+            (dll.stream_read)(
+                handle,
+                buf.as_mut_ptr(),
+                buf.len(),
+                timeout_ms,
+                &mut out_read,
+            )
+        };
+        match rc {
+            0 => out_read as isize,
+            -2 => -1,
+            _ => -2,
+        }
     }
 
     /// 阻塞写入数据（供 spawn_blocking 泵调用）：>0 写入字节数，-1 超时，<-1 出错
@@ -1291,7 +1307,21 @@ impl LocalP2pStreamHandle {
         let Some(dll) = load_dll(false) else {
             return -2;
         };
-        unsafe { (dll.stream_write)(handle, buf.as_ptr(), buf.len(), timeout_ms) }
+        let mut out_written: usize = 0;
+        let rc = unsafe {
+            (dll.stream_write)(
+                handle,
+                buf.as_ptr(),
+                buf.len(),
+                timeout_ms,
+                &mut out_written,
+            )
+        };
+        match rc {
+            0 => out_written as isize,
+            -2 => -1,
+            _ => -2,
+        }
     }
 
     pub fn shutdown_handle(handle: u64) {
