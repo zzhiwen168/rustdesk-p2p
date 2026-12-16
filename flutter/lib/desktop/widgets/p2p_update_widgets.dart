@@ -1105,12 +1105,13 @@ class _P2pUpdateSettingsCardState extends State<P2pUpdateSettingsCard> {
                           ),
                         ),
                     ],
-                  ),
+                  ],
                 ),
               ),
             ),
           ),
         ),
+      ),
       ],
     );
   }
