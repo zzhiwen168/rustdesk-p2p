@@ -1383,7 +1383,7 @@ pub fn launch_uac_manual_verified_installer_from_snapshot(
     if !actual_sha.eq_ignore_ascii_case(expected_sha) {
         return Err("安装包本地 SHA-256 二次复验不一致，已拒绝执行".to_owned());
     }
-    let params = "/VERYSILENT /NORESTART /CLOSEAPPLICATIONS /RESTARTEXITCODE=3010 /TASKS=\"desktopicon,installservice\"";
+    let params = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /RESTARTEXITCODE=3010 /TASKS=\"desktopicon,installservice\"";
     win_sys::shell_execute_runas(&canon_file, params)?;
     Ok("已通过管理员 UAC 授权启动无向导静默覆盖更新，预计 10–20 秒后自动重启恢复。".to_owned())
 }
@@ -1552,10 +1552,13 @@ fn execute_installed_update_transaction(
         ));
     }
 
-    // 3. 显式停止 RustDesk 系统服务并轮询等待真实 STOPPED
+    // 3. 显式停止 RustDesk 系统服务并清理同安装目录内残留托盘/GUI 进程（彻底杜绝托盘屏蔽关闭信号导致安装器卡住）
     #[cfg(target_os = "windows")]
-    if !win_sys::stop_rustdesk_service_and_wait(15_000) {
-        return Err("停止旧版 RustDesk 系统服务超时，已中止更新避免文件损坏".to_owned());
+    {
+        if !win_sys::stop_rustdesk_service_and_wait(15_000) {
+            return Err("停止旧版 RustDesk 系统服务超时，已中止更新避免文件损坏".to_owned());
+        }
+        win_sys::terminate_app_dir_rustdesk_processes(app_dir);
     }
 
     // 4. 在 {app} 目录树之外创建旧版回滚快照（绝不触碰 config\ 与 updates\）
@@ -1571,7 +1574,7 @@ fn execute_installed_update_transaction(
     let exec_res = {
         let log_path = work_root.join("inno_install.log");
         let install_args = format!(
-            "/VERYSILENT /NORESTART /CLOSEAPPLICATIONS /RESTARTEXITCODE=3010 /TASKS=\"desktopicon,installservice\" /LOG=\"{}\"",
+            "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /RESTARTEXITCODE=3010 /TASKS=\"desktopicon,installservice\" /LOG=\"{}\"",
             log_path.to_string_lossy()
         );
         win_sys::run_in_job_with_timeout(
@@ -2536,6 +2539,12 @@ mod win_sys {
         fn ResumeThread(h_thread: *mut c_void) -> u32;
         fn GetExitCodeProcess(h_process: *mut c_void, exit_code: *mut u32) -> i32;
         fn TerminateProcess(h_process: *mut c_void, exit_code: u32) -> i32;
+        fn QueryFullProcessImageNameW(
+            h_process: *mut c_void,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -2777,6 +2786,93 @@ mod win_sys {
             return Err("回滚后重启旧版 RustDesk 系统服务失败".to_owned());
         }
         Ok(())
+    }
+
+    /// 精确关闭位于指定安装目录内的残留 `RustDesk.exe`（如常驻系统托盘 `--tray` / `--cm` / GUI），
+    /// 绝不误杀其他目录程序或位于 `{app}` 外部的独立更新助手 `RustDeskP2PUpdater.exe`
+    pub fn terminate_app_dir_rustdesk_processes(app_dir: &Path) {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use windows::Win32::Foundation::{CloseHandle as WinCloseHandle, HANDLE as WinHANDLE};
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+
+        const PROCESS_TERMINATE: u32 = 0x0001;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+        let target_exe_lower = fs::canonicalize(app_dir.join("RustDesk.exe"))
+            .unwrap_or_else(|_| app_dir.join("RustDesk.exe"))
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let target_exe_plain = target_exe_lower
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&target_exe_lower)
+            .to_owned();
+        let self_pid = std::process::id();
+
+        let mut handles_to_wait: Vec<*mut c_void> = Vec::new();
+        unsafe {
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return;
+            };
+            if snapshot == WinHANDLE::default() {
+                return;
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snapshot, &mut entry).is_ok() {
+                loop {
+                    let pid = entry.th32ProcessID;
+                    if pid != 0 && pid != self_pid {
+                        let nul_pos = entry
+                            .szExeFile
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(entry.szExeFile.len());
+                        let proc_name = OsString::from_wide(&entry.szExeFile[..nul_pos])
+                            .to_string_lossy()
+                            .to_ascii_lowercase();
+                        if proc_name == "rustdesk.exe" {
+                            let h = OpenProcess(
+                                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                                0,
+                                pid,
+                            );
+                            if !h.is_null() {
+                                let mut buf = vec![0u16; 1024];
+                                let mut len = buf.len() as u32;
+                                let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+                                let matched = if ok != 0 && len > 0 {
+                                    let img = OsString::from_wide(&buf[..len as usize])
+                                        .to_string_lossy()
+                                        .to_ascii_lowercase();
+                                    let img_plain = img.strip_prefix(r"\\?\").unwrap_or(&img);
+                                    img_plain == target_exe_plain
+                                } else {
+                                    false
+                                };
+                                if matched {
+                                    let _ = TerminateProcess(h, 0);
+                                    handles_to_wait.push(h);
+                                } else {
+                                    CloseHandle(h);
+                                }
+                            }
+                        }
+                    }
+                    if Process32NextW(snapshot, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = WinCloseHandle(snapshot);
+            for h in handles_to_wait {
+                let _ = WaitForSingleObject(h, 2500);
+                CloseHandle(h);
+            }
+        }
     }
 
     pub fn wait_pid_exit(pid: u32, max_wait_ms: u64) {
