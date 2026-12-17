@@ -66,21 +66,20 @@ const HOST_IDLE: u8 = 0;
 const HOST_BINDING: u8 = 1;
 const HOST_READY: u8 = 2;
 
-const DEFAULT_DATAPLANE_TCP_BUFFER_BYTES: usize = 1024 * 1024;
+const DEFAULT_DATAPLANE_TCP_BUFFER_BYTES: usize = 256 * 1024;
 const MIN_DATAPLANE_TCP_BUFFER_BYTES: usize = 128 * 1024;
 const MAX_DATAPLANE_TCP_BUFFER_BYTES: usize = 4 * 1024 * 1024;
-const DEFAULT_COPY_BUFFER_BYTES: usize = 128 * 1024;
+const DEFAULT_COPY_BUFFER_BYTES: usize = 32 * 1024;
 const MIN_COPY_BUFFER_BYTES: usize = 16 * 1024;
 const MAX_COPY_BUFFER_BYTES: usize = 512 * 1024;
 const DEFAULT_MULTI_THREAD_COUNT: u32 = 4;
 
-/// 默认多区域直连公网 IP STUN 列表（覆盖亚太/国内与欧美国际节点，避开代理 Fake-IP DNS 污染）
+/// 默认多区域直连公网 IP STUN 列表（国内低延迟节点优先，海外节点兜底，移除国内直连不可达节点并避开 Fake-IP 污染）
 pub const DEFAULT_DIRECT_STUN_SERVERS: &[&str] = &[
-    "162.159.207.0:3478",
-    "74.125.250.129:19302",
     "111.206.174.3:3478",
     "106.12.71.140:3478",
     "120.132.47.26:3478",
+    "162.159.207.0:3478",
 ];
 
 fn default_protocol_udp() -> String {
@@ -124,10 +123,10 @@ pub struct P2pConfig {
     /// 实验性 UDP Reed-Solomon 前向纠错（默认 false；仅在非拥塞随机无线丢包链路下由用户显式开启）
     #[serde(default)]
     pub enable_udp_fec: bool,
-    /// `SmoltcpPlane` 单流 TCP 收发窗口大小（字节，默认 1 MiB，支持 128 KiB ~ 4 MiB）
+    /// `SmoltcpPlane` 单流 TCP 收发窗口大小（字节，默认 256 KiB，支持 128 KiB ~ 4 MiB）
     #[serde(default = "default_dataplane_tcp_buffer_bytes")]
     pub dataplane_tcp_buffer_bytes: usize,
-    /// 流转发读写拷贝块大小（字节，默认 128 KiB，支持 16 KiB ~ 512 KiB）
+    /// 流转发读写拷贝块大小（字节，默认 32 KiB，支持 16 KiB ~ 512 KiB）
     #[serde(default = "default_copy_buffer_bytes")]
     pub copy_buffer_bytes: usize,
     /// EasyTier 内部多线程工作数（默认 4，范围 1..=8）
@@ -423,7 +422,16 @@ async fn verify_unique_peer_route_async(
 struct ActiveDirectStream {
     reader: Arc<tokio::sync::Mutex<ReadHalf<easytier_core::gateway::DataPlaneTcpStream>>>,
     writer: Arc<tokio::sync::Mutex<WriteHalf<easytier_core::gateway::DataPlaneTcpStream>>>,
+    closed: Arc<AtomicBool>,
+    cancel_notify: Arc<tokio::sync::Notify>,
     _permit: OwnedSemaphorePermit,
+}
+
+impl ActiveDirectStream {
+    fn signal_close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.cancel_notify.notify_waiters();
+    }
 }
 
 struct StreamRegistry {
@@ -456,6 +464,8 @@ impl StreamRegistry {
             Arc::new(ActiveDirectStream {
                 reader: Arc::new(tokio::sync::Mutex::new(r)),
                 writer: Arc::new(tokio::sync::Mutex::new(w)),
+                closed: Arc::new(AtomicBool::new(false)),
+                cancel_notify: Arc::new(tokio::sync::Notify::new()),
                 _permit: permit,
             }),
         );
@@ -470,12 +480,19 @@ impl StreamRegistry {
     }
 
     fn remove(&mut self, id: u64) -> Option<Arc<ActiveDirectStream>> {
-        self.streams.remove(&id)
+        let removed = self.streams.remove(&id);
+        if let Some(ref s) = removed {
+            s.signal_close();
+        }
+        removed
     }
 
     fn close_all(&mut self) -> usize {
         self.accepting = false;
         let count = self.streams.len();
+        for s in self.streams.values() {
+            s.signal_close();
+        }
         self.streams.clear();
         count
     }
@@ -1396,6 +1413,119 @@ enable_udp_fec = {udp_fec}
         Ok(stream_id)
     }
 
+    /// 零分配热路径：直接从零回环数据流读取字节到调用方 `dst` 切片；
+    /// 成功返回 `Ok(Some(n))`（`n == 0` 表示 EOF），超时返回 `Ok(None)`，流关闭/引擎停机时瞬时唤醒返回。
+    pub fn stream_read_into(
+        &self,
+        stream_id: u64,
+        dst: &mut [u8],
+        timeout: Duration,
+    ) -> Result<Option<usize>> {
+        self.ensure_accepting()?;
+        if dst.is_empty() {
+            return Ok(Some(0));
+        }
+        let handle = self
+            .stream_registry
+            .lock()
+            .get(stream_id)
+            .ok_or_else(|| anyhow!("无效或已关闭的 P2P 数据流句柄: {stream_id}"))?;
+        if handle.closed.load(Ordering::Acquire) {
+            return Ok(Some(0));
+        }
+        let capped = dst.len().min(MAX_COPY_BUFFER_BYTES);
+        let target = &mut dst[..capped];
+        let wait_dur = timeout.clamp(Duration::from_millis(10), Duration::from_secs(30));
+
+        if tokio::runtime::Handle::try_current().is_err() {
+            if !self.running.load(Ordering::Acquire) {
+                return Ok(Some(0));
+            }
+            let reader = handle.reader.clone();
+            let closed = handle.closed.clone();
+            let cancel_notify = handle.cancel_notify.clone();
+            let running = self.running.clone();
+            return self.runtime_handle.block_on(async move {
+                let mut guard = {
+                    let notified = cancel_notify.notified();
+                    tokio::pin!(notified);
+                    let _ = notified.as_mut().enable();
+                    if closed.load(Ordering::Acquire) || !running.load(Ordering::Acquire) {
+                        return Ok(Some(0));
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = &mut notified => return Ok(Some(0)),
+                        g = reader.lock() => g,
+                    }
+                };
+                let notified = cancel_notify.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
+                if closed.load(Ordering::Acquire) || !running.load(Ordering::Acquire) {
+                    return Ok(Some(0));
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => Ok(Some(0)),
+                    res = tokio::time::timeout(wait_dur, guard.read(target)) => match res {
+                        Ok(Ok(n)) => Ok(Some(n)),
+                        Ok(Err(e)) => Err(anyhow!("读取 P2P 数据流失败: {e}")),
+                        Err(_) => Ok(None),
+                    }
+                }
+            });
+        }
+
+        // 若调用方位于本 DLL 同一个 Tokio 异步工作线程中（例如单元测试），回退至任务桥接避免嵌套 block_on panic
+        let reader = handle.reader.clone();
+        let closed = handle.closed.clone();
+        let cancel_notify = handle.cancel_notify.clone();
+        let running = self.running.clone();
+        let bytes_opt = self.run_sync_timeout(wait_dur + Duration::from_millis(500), async move {
+            let mut guard = {
+                let notified = cancel_notify.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
+                if closed.load(Ordering::Acquire) || !running.load(Ordering::Acquire) {
+                    return Ok(Some(Vec::new()));
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => return Ok(Some(Vec::new())),
+                    g = reader.lock() => g,
+                }
+            };
+            let notified = cancel_notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if closed.load(Ordering::Acquire) || !running.load(Ordering::Acquire) {
+                return Ok(Some(Vec::new()));
+            }
+            let mut buf = vec![0u8; capped];
+            tokio::select! {
+                biased;
+                _ = &mut notified => Ok(Some(Vec::new())),
+                res = tokio::time::timeout(wait_dur, guard.read(&mut buf)) => match res {
+                    Ok(Ok(n)) => {
+                        buf.truncate(n);
+                        Ok(Some(buf))
+                    }
+                    Ok(Err(e)) => Err(anyhow!("读取 P2P 数据流失败: {e}")),
+                    Err(_) => Ok(None),
+                }
+            }
+        })??;
+        match bytes_opt {
+            Some(bytes) => {
+                let n = bytes.len().min(target.len());
+                target[..n].copy_from_slice(&bytes[..n]);
+                Ok(Some(n))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// 从零回环数据流读取最多 `max_len` 字节；超时返回 `Ok(None)`，EOF 返回 `Ok(Some(Vec::new()))`。
     pub fn stream_read(
         &self,
@@ -1403,34 +1533,21 @@ enable_udp_fec = {udp_fec}
         max_len: usize,
         timeout: Duration,
     ) -> Result<Option<Vec<u8>>> {
-        self.ensure_accepting()?;
         if max_len == 0 {
+            self.ensure_accepting()?;
             return Ok(Some(Vec::new()));
         }
-        let handle = self
-            .stream_registry
-            .lock()
-            .get(stream_id)
-            .ok_or_else(|| anyhow!("无效或已关闭的 P2P 数据流句柄: {stream_id}"))?;
-        let capped = max_len.min(MAX_COPY_BUFFER_BYTES);
-        let wait_dur = timeout.clamp(Duration::from_millis(10), Duration::from_secs(30));
-        let reader = handle.reader.clone();
-
-        self.run_sync_timeout(wait_dur + Duration::from_millis(500), async move {
-            let mut guard = reader.lock().await;
-            let mut buf = vec![0u8; capped];
-            match tokio::time::timeout(wait_dur, guard.read(&mut buf)).await {
-                Ok(Ok(n)) => {
-                    buf.truncate(n);
-                    Ok(Some(buf))
-                }
-                Ok(Err(e)) => Err(anyhow!("读取 P2P 数据流失败: {e}")),
-                Err(_) => Ok(None),
+        let mut buf = vec![0u8; max_len.min(MAX_COPY_BUFFER_BYTES)];
+        match self.stream_read_into(stream_id, &mut buf, timeout)? {
+            Some(n) => {
+                buf.truncate(n);
+                Ok(Some(buf))
             }
-        })?
+            None => Ok(None),
+        }
     }
 
-    /// 向零回环数据流写入字节；超时返回 `Ok(None)`，成功返回实际写入字节数 `Ok(Some(n))`。
+    /// 零分配热路径：向零回环数据流直接写入调用方切片；超时返回 `Ok(None)`，成功返回实际写入字节数 `Ok(Some(n))`。
     pub fn stream_write(
         &self,
         stream_id: u64,
@@ -1446,25 +1563,95 @@ enable_udp_fec = {udp_fec}
             .lock()
             .get(stream_id)
             .ok_or_else(|| anyhow!("无效或已关闭的 P2P 数据流句柄: {stream_id}"))?;
-        let payload = data[..data.len().min(MAX_COPY_BUFFER_BYTES)].to_vec();
+        if handle.closed.load(Ordering::Acquire) {
+            return Err(anyhow!("P2P 数据流句柄已关闭: {stream_id}"));
+        }
+        let src = &data[..data.len().min(MAX_COPY_BUFFER_BYTES)];
         let wait_dur = timeout.clamp(Duration::from_millis(10), Duration::from_secs(30));
-        let writer = handle.writer.clone();
 
+        if tokio::runtime::Handle::try_current().is_err() {
+            if !self.running.load(Ordering::Acquire) {
+                return Err(anyhow!("P2P 引擎已停止"));
+            }
+            let writer = handle.writer.clone();
+            let closed = handle.closed.clone();
+            let cancel_notify = handle.cancel_notify.clone();
+            let running = self.running.clone();
+            return self.runtime_handle.block_on(async move {
+                let mut guard = {
+                    let notified = cancel_notify.notified();
+                    tokio::pin!(notified);
+                    let _ = notified.as_mut().enable();
+                    if closed.load(Ordering::Acquire) || !running.load(Ordering::Acquire) {
+                        return Err(anyhow!("P2P 数据流已关闭"));
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = &mut notified => return Err(anyhow!("P2P 数据流已关闭")),
+                        g = writer.lock() => g,
+                    }
+                };
+                let notified = cancel_notify.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
+                if closed.load(Ordering::Acquire) || !running.load(Ordering::Acquire) {
+                    return Err(anyhow!("P2P 数据流已关闭"));
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => Err(anyhow!("P2P 数据流已关闭")),
+                    res = tokio::time::timeout(wait_dur, guard.write(src)) => match res {
+                        Ok(Ok(n)) => Ok(Some(n)),
+                        Ok(Err(e)) => Err(anyhow!("写入 P2P 数据流失败: {e}")),
+                        Err(_) => Ok(None),
+                    }
+                }
+            });
+        }
+
+        let payload = src.to_vec();
+        let writer = handle.writer.clone();
+        let closed = handle.closed.clone();
+        let cancel_notify = handle.cancel_notify.clone();
+        let running = self.running.clone();
         self.run_sync_timeout(wait_dur + Duration::from_millis(500), async move {
-            let mut guard = writer.lock().await;
-            match tokio::time::timeout(wait_dur, guard.write(&payload)).await {
-                Ok(Ok(n)) => Ok(Some(n)),
-                Ok(Err(e)) => Err(anyhow!("写入 P2P 数据流失败: {e}")),
-                Err(_) => Ok(None),
+            let mut guard = {
+                let notified = cancel_notify.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
+                if closed.load(Ordering::Acquire) || !running.load(Ordering::Acquire) {
+                    return Err(anyhow!("P2P 数据流已关闭"));
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => return Err(anyhow!("P2P 数据流已关闭")),
+                    g = writer.lock() => g,
+                }
+            };
+            let notified = cancel_notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if closed.load(Ordering::Acquire) || !running.load(Ordering::Acquire) {
+                return Err(anyhow!("P2P 数据流已关闭"));
+            }
+            tokio::select! {
+                biased;
+                _ = &mut notified => Err(anyhow!("P2P 数据流已关闭")),
+                res = tokio::time::timeout(wait_dur, guard.write(&payload)) => match res {
+                    Ok(Ok(n)) => Ok(Some(n)),
+                    Ok(Err(e)) => Err(anyhow!("写入 P2P 数据流失败: {e}")),
+                    Err(_) => Ok(None),
+                }
             }
         })?
     }
 
-    /// 优雅半关闭写方向（发送 FIN）
+    /// 优雅半关闭写方向（发送 FIN）并唤醒阻塞中的读写调用
     pub fn stream_shutdown(&self, stream_id: u64) -> Result<()> {
         let Some(handle) = self.stream_registry.lock().get(stream_id) else {
             return Ok(());
         };
+        handle.signal_close();
         let writer = handle.writer.clone();
         self.run_sync_timeout(Duration::from_secs(2), async move {
             let mut guard = writer.lock().await;
@@ -1997,7 +2184,10 @@ mod tests {
         assert_eq!(v2_default.effective_egress_policy(), EgressPolicy::SystemDefault);
         assert_eq!(v2_default.default_protocol, "udp");
         assert!(!v2_default.enable_udp_fec);
-        assert_eq!(v2_default.effective_dataplane_tcp_buffer_bytes(), 1024 * 1024);
+        assert_eq!(v2_default.effective_dataplane_tcp_buffer_bytes(), 256 * 1024);
+        assert_eq!(v2_default.effective_copy_buffer_bytes(), 32 * 1024);
+        assert_eq!(DEFAULT_DIRECT_STUN_SERVERS.first(), Some(&"111.206.174.3:3478"));
+        assert!(!DEFAULT_DIRECT_STUN_SERVERS.iter().any(|s| s.starts_with("74.125.250.129:")));
 
         let legacy_bypass: P2pConfig = serde_json::from_value(serde_json::json!({
             "local_id": "100000001",
@@ -2172,9 +2362,12 @@ mod tests {
             }
         }
 
-        let buf_size = easytier_core::gateway::set_dataplane_tcp_buffer_size(
+        let default_buf = easytier_core::gateway::set_dataplane_tcp_buffer_size(
             DEFAULT_DATAPLANE_TCP_BUFFER_BYTES,
         );
+        assert_eq!(default_buf, 256 * 1024);
+
+        let buf_size = easytier_core::gateway::set_dataplane_tcp_buffer_size(1024 * 1024);
         assert_eq!(buf_size, 1024 * 1024);
 
         let mut device = CaptureDevice {

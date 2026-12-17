@@ -421,17 +421,16 @@ pub unsafe extern "C" fn rd_p2p_stream_read(
         }
         let engine = current_engine()?;
         let timeout = Duration::from_millis((timeout_ms.max(10)) as u64);
+        let dst = if buf_len == 0 {
+            &mut [][..]
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(buf, buf_len) }
+        };
         match engine
-            .stream_read(stream_id, buf_len, timeout)
+            .stream_read_into(stream_id, dst, timeout)
             .map_err(|e| format!("{e:#}"))?
         {
-            Some(bytes) => {
-                let n = bytes.len().min(buf_len);
-                if n > 0 {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, n);
-                    }
-                }
+            Some(n) => {
                 unsafe {
                     out_read.write(n);
                 }

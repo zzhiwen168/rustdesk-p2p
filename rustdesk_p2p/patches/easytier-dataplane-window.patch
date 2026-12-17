@@ -25,9 +25,9 @@ index 61e5b2b..c4b803c 100644
 +    },
  };
  
-+/// Default per-socket TCP RX/TX buffer size (1 MiB) for the userspace smoltcp data plane.
-+/// At 120 ms RTT, 1 MiB raises the single-flow BDP ceiling from ~8.74 Mbps (128 KiB) to ~69.9 Mbps.
-+pub const DEFAULT_DATAPLANE_TCP_BUFFER_SIZE: usize = 1024 * 1024;
++/// Default per-socket TCP RX/TX buffer size (256 KiB) for the userspace smoltcp data plane.
++/// At 60 ms RTT, 256 KiB sustains ~34 Mbps while avoiding multi-second bufferbloat on wireless/WAN links.
++pub const DEFAULT_DATAPLANE_TCP_BUFFER_SIZE: usize = 256 * 1024;
 +pub const MIN_DATAPLANE_TCP_BUFFER_SIZE: usize = 128 * 1024;
 +pub const MAX_DATAPLANE_TCP_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 +

@@ -19,7 +19,7 @@
 
 #define MyAppName "RustDesk P2P 增强版"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.3-p2p.6"
+  #define MyAppVersion "1.5.3-p2p.7"
 #endif
 #define MyAppPublisher "RustDesk P2P 社区优化版"
 #define MyAppExeName "RustDesk.exe"

@@ -171,7 +171,7 @@ class _P2pSettingsCardState extends State<P2pSettingsCard> {
     String proto = existing?['default_protocol']?.toString() ?? 'udp';
     String egress = existing?['egress_policy']?.toString() ?? 'system_default';
     String routing = existing?['routing_mode']?.toString() ?? 'smart_hybrid';
-    int tcpKib = (existing?['dataplane_tcp_buffer_kib'] as num?)?.toInt() ?? 1024;
+    int tcpKib = (existing?['dataplane_tcp_buffer_kib'] as num?)?.toInt() ?? 256;
     String? selectedNic = existing?['physical_nic_name']?.toString();
     final List<String> nics = ((_data['physical_nics'] as List?) ?? [])
         .map((e) => (e is Map ? e['name']?.toString() : null) ?? '')
@@ -281,15 +281,16 @@ class _P2pSettingsCardState extends State<P2pSettingsCard> {
                   ),
                   const SizedBox(height: 8),
                   DropdownButtonFormField<int>(
-                    value: [128, 512, 1024, 2048].contains(tcpKib) ? tcpKib : 1024,
+                    value: [128, 256, 512, 1024, 2048].contains(tcpKib) ? tcpKib : 256,
                     decoration: const InputDecoration(labelText: '数据面 TCP 窗口大小'),
                     items: const [
-                      DropdownMenuItem(value: 1024, child: Text('1024 KiB（默认 1 MiB）')),
-                      DropdownMenuItem(value: 2048, child: Text('2048 KiB（2 MiB 高延迟大带宽）')),
-                      DropdownMenuItem(value: 512, child: Text('512 KiB')),
-                      DropdownMenuItem(value: 128, child: Text('128 KiB（低内存兼容）')),
+                      DropdownMenuItem(value: 256, child: Text('256 KiB（推荐默认：低延迟防缓冲膨胀）')),
+                      DropdownMenuItem(value: 128, child: Text('128 KiB（极致低延迟 / 热点弱网）')),
+                      DropdownMenuItem(value: 512, child: Text('512 KiB（大带宽平衡）')),
+                      DropdownMenuItem(value: 1024, child: Text('1024 KiB（1 MiB 高延迟光纤专用）')),
+                      DropdownMenuItem(value: 2048, child: Text('2048 KiB（2 MiB 跨国高延迟大带宽）')),
                     ],
-                    onChanged: (v) => setDlgState(() => tcpKib = v ?? 1024),
+                    onChanged: (v) => setDlgState(() => tcpKib = v ?? 256),
                   ),
                 ],
               ),
@@ -478,7 +479,7 @@ class _P2pSettingsCardState extends State<P2pSettingsCard> {
                   if (activeProfile != null) ...[
                     _buildKvRow(
                       '锚点与协议',
-                      '${((activeProfile['anchors'] as List?) ?? []).join(', ')}  [${activeProfile['default_protocol'] ?? 'udp'} / ${activeProfile['dataplane_tcp_buffer_kib'] ?? 1024} KiB]',
+                      '${((activeProfile['anchors'] as List?) ?? []).join(', ')}  [${activeProfile['default_protocol'] ?? 'udp'} / ${activeProfile['dataplane_tcp_buffer_kib'] ?? 256} KiB]',
                     ),
                     _buildKvRow(
                       '出口策略',

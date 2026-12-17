@@ -875,7 +875,7 @@ class _P2pUpdateSettingsCardState extends State<P2pUpdateSettingsCard> {
                       runSpacing: 6,
                       children: [
                         _badge(
-                          '当前版本：${_state.currentVersion.isEmpty ? "1.5.3-p2p.6" : _state.currentVersion}',
+                          '当前版本：${_state.currentVersion.isEmpty ? "1.5.3-p2p.7" : _state.currentVersion}',
                           widget.accentColor,
                         ),
                         _badge(

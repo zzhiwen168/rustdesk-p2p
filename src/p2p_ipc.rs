@@ -66,7 +66,7 @@ impl Drop for ActiveTunnelGuard {
 }
 
 const MAX_IPC_FRAME_BYTES: usize = 256 * 1024;
-const STREAM_CHUNK_BYTES: usize = 128 * 1024;
+const STREAM_CHUNK_BYTES: usize = 32 * 1024;
 const STREAM_IO_TIMEOUT_MS: u32 = 1500;
 const PIPE_IO_TIMEOUT: Duration = Duration::from_secs(6);
 
@@ -253,17 +253,17 @@ async fn pump_local_handle_with_async_io<S>(
     let cancel_notify = Arc::new(tokio::sync::Notify::new());
     let (mut io_read, mut io_write) = tokio::io::split(io_stream);
 
-    // Pipe/Duplex -> EasyTier Stream 写通道
-    let (tx_to_p2p, mut rx_to_p2p) = mpsc::channel::<Vec<u8>>(8);
+    // Pipe/Duplex -> EasyTier Stream 写通道（上限 4 * 32 KiB = 128 KiB，避免额外缓冲膨胀）
+    let (tx_to_p2p, mut rx_to_p2p) = mpsc::channel::<Vec<u8>>(4);
     // EasyTier Stream -> Pipe/Duplex 读通道
-    let (tx_from_p2p, mut rx_from_p2p) = mpsc::channel::<Vec<u8>>(8);
+    let (tx_from_p2p, mut rx_from_p2p) = mpsc::channel::<Vec<u8>>(4);
 
     let h_write = handle_arc.clone();
     let cancel_w = cancel.clone();
     let notify_w = cancel_notify.clone();
     let p2p_writer = tokio::task::spawn_blocking(move || {
         let _keep_alive = h_write;
-        const MAX_CONSECUTIVE_WRITE_TIMEOUTS: u32 = 10;
+        const MAX_CONSECUTIVE_WRITE_TIMEOUTS: u32 = 20;
         while let Some(chunk) = rx_to_p2p.blocking_recv() {
             if cancel_w.load(Ordering::Acquire) {
                 break;
@@ -318,7 +318,7 @@ async fn pump_local_handle_with_async_io<S>(
                         Err(mpsc::error::TrySendError::Closed(_)) => return,
                         Err(mpsc::error::TrySendError::Full(returned)) => {
                             pending = returned;
-                            std::thread::sleep(Duration::from_millis(10));
+                            std::thread::sleep(Duration::from_millis(1));
                         }
                     }
                 }
@@ -2097,10 +2097,11 @@ mod win_admin_dialog {
 
     const PROTOS: &[&str] = &["udp", "tcp", "ws", "wss"];
     const TCP_BUF_CHOICES: &[(u32, &str)] = &[
-        (1024, "1024 KiB（默认 1 MiB，平衡延迟与大带宽）"),
-        (2048, "2048 KiB（2 MiB，高延迟跨区大带宽优化）"),
-        (512, "512 KiB（中等窗口）"),
-        (128, "128 KiB（低内存兼容模式）"),
+        (256, "256 KiB（推荐默认：低延迟防缓冲膨胀）"),
+        (128, "128 KiB（极致低延迟 / 热点弱网）"),
+        (512, "512 KiB（大带宽平衡）"),
+        (1024, "1024 KiB（1 MiB 高延迟光纤专用）"),
+        (2048, "2048 KiB（2 MiB 跨区高延迟大带宽）"),
     ];
 
     struct DialogState {
@@ -2469,7 +2470,7 @@ mod win_admin_dialog {
                             let tcp_kib = TCP_BUF_CHOICES
                                 .get(buf_idx)
                                 .map(|(k, _)| *k)
-                                .unwrap_or(1024);
+                                .unwrap_or(256);
 
                             let upsert = P2pProfileUpsert {
                                 id: st.editing_id.clone(),

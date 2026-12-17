@@ -1,6 +1,6 @@
 # 文件功能：将已通过全量验收的 GitHub Actions 构建产物一键发布为正式 GitHub Release（含应用内无痛更新清单与 Ed25519 签名）
 # 触发方式：
-# 1. 推送 v* 标签（如 v1.5.3-p2p.6）自动从最新成功的 Build RustDesk Windows P2P 运行中拉取产物并发布 Release；
+# 1. 推送 v* 标签（如 v1.5.3-p2p.7）自动从最新成功的 Build RustDesk Windows P2P 运行中拉取产物并发布 Release；
 # 2. 或在 Actions 页面手动点击 Run workflow 指定 run_id 与 release_tag 发布。
 # 产出资产：
 # - RustDesk-P2P-1.5.3-x64-Setup.exe（标准安装程序）
@@ -19,9 +19,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release 标签名（例如 v1.5.3-p2p.6）"
+        description: "Release 标签名（例如 v1.5.3-p2p.7）"
         required: true
-        default: "v1.5.3-p2p.6"
+        default: "v1.5.3-p2p.7"
       run_id:
         description: "指定已成功的 Build Run ID（留空则自动查找最近一次成功的构建）"
         required: false
@@ -169,11 +169,12 @@ jobs:
           - **`update-manifest.json`** / **`update-manifest.json.sig`**：应用内自动更新标准校验清单与 Ed25519 离线签名。
           - **`SHA256SUMS.txt`**：全部安装包 SHA-256 完整性校验清单。
 
-          ### V2 核心特性
-          1. **应用内自动检查与无痛静默更新**：支持启动后后台检查、桌面首页轻提示、手动一键更新与「无活跃远控会话空闲 60 秒自动静默升级」；采用 HTTPS 白名单 + SHA-256 + Ed25519 离线签名双重校验，并内置独立更新助手与防远程失联自动回滚看门狗，支持可选国内 HTTPS 镜像加速源。
-          2. **软件内菜单热配置与多档案管理**：在「设置 -> 网络 -> P2P 加速网络」随时切换、修改或替换锚点服务器与密钥，采用用户作用域 DPAPI 加密仓与双认证 Named Pipe，无需重装客户端即可 5 秒内热重载生效。
-          3. **普适三态出口策略 + 双层安全路由**：默认遵循系统路由（兼容企业 VPN / Tailscale / ZeroTier），可选仅绕过本机代理 TUN（Clash / Mihomo / sing-box，同出口 DNS 防 Fake-IP）或强制物理网卡；支持「智能融合」与「强制隧道（StrictOverlay）」。
-          4. **传输速率与画质深度优化**：EasyTier 数据面 1–4 MiB 可调 TCP 滑动窗口，60 FPS 码率校准与「标准 / P2P 高清增强 / 清晰文字」三档画质预设。
+          ### V2 核心特性与本次重点修复（v1.5.3-p2p.7）
+          1. **彻底根治双对称 NAT（Symmetric NAT）场景下的超高延迟与周期性断连**：`SmartHybrid` 智能融合模式现仅在 EasyTier 已确认真直连 P2P（`peer_state == 2`）时并入直连竞速；当双方无法打洞、仅处于锚点中继（`peer_state == 1`）时不再走 EasyTier 双层 TCP-over-TCP 覆盖中继，自动回落原生单层中继保证低延迟稳定不断连（仍保留 `StrictOverlay` 供强制双层加密需求使用）。
+          2. **数据面抗缓冲膨胀（Anti-Bufferbloat）与国内 STUN 优先探测**：用户态 `SmoltcpPlane` 默认单连接 TCP 窗口调整为 `256 KiB`（保留 `128 KiB–4 MiB` 菜单可调）、转发分块收紧至 `32 KiB`，并将国内低延迟 STUN 节点置顶以加速公网 NAT 识别与 UDP 打洞。
+          3. **零回环流 FFI 零分配/零派生低延迟热路径重构**：`rd_p2p_stream_read` / `rd_p2p_stream_write` 消除逐包任务派生与 128 KiB 堆分配，引入无竞态瞬时取消唤醒；写超时容忍窗口对齐至 30 秒。
+          4. **修复手动管理员覆盖安装 `ExitCode=7`**：`rustdesk-p2p.iss` 在锁定受保护 `config\p2p_secrets.dpapi` 期间按最小特权临时启用备份/还原特权并保持 `SYSTEM` 独占 Protected DACL，手动双击覆盖升级与应用内一键无痛升级全面稳定。
+          5. **应用内无痛静默更新与 Ed25519 离线强制验签**：支持启动自动检查、一键静默升级与空闲 60 秒自动升级；采用 HTTPS 白名单 + SHA-256 + Ed25519 离线签名双重校验与防远程失联自动回滚看门狗。
 
           > 构建来源：GitHub Actions Run [#__RUN_ID__](https://github.com/__REPO__/actions/runs/__RUN_ID__)
           EOF

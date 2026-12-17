@@ -1091,7 +1091,7 @@ pub fn sync_or_reload_local_engine(host_bridge_port: Option<u16>) -> Result<bool
         "default_protocol": resolved.profile.default_protocol,
         "enable_udp_fec": resolved.profile.enable_udp_fec,
         "dataplane_tcp_buffer_bytes": (resolved.profile.dataplane_tcp_buffer_kib as usize) * 1024,
-        "copy_buffer_bytes": 128 * 1024,
+        "copy_buffer_bytes": 32 * 1024,
         "multi_thread_count": 4,
         "enable_kcp_proxy": false,
         "enable_quic_proxy": false,

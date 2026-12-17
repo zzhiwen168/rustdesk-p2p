@@ -27,7 +27,7 @@ env:
   LLVM_VERSION: "15.0.6"
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   RUSTDESK_ENGINE_SHA256: "ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e"
-  RUSTDESK_P2P_RELEASE_VERSION: "1.5.3-p2p.6"
+  RUSTDESK_P2P_RELEASE_VERSION: "1.5.3-p2p.7"
 
 jobs:
   # 仅生成 Windows x64（Flutter 3.24.5）所需的 flutter-rust-bridge 桥接文件，兼容 SHA-256 仓库

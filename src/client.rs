@@ -582,7 +582,11 @@ impl Client {
                     false,
                 ));
             }
-            let eligible = query.service_available && query.peer_state > 0;
+            // SmartHybrid 仅在 EasyTier 已确认真直连 P2P（peer_state == 2，cost == 1）时才并入直连竞速；
+            // 当 peer_state == 1（例如双 Symmetric NAT 无法打洞、仅走锚点 TCP 中继）时，不强制走 EasyTier
+            // 双层 TCP-over-TCP 中继，交由原生 RustDesk 直连/单层中继（21117）保证低延迟稳定不断连；
+            // 若用户需要强制双层加密，可显式选择 StrictOverlay 模式。
+            let eligible = query.service_available && query.peer_state == 2;
             log::info!(
                 "SmartHybrid P2P 预检: peer={}, service_available={}, peer_state={}, is_warm={}, easytier_eligible={}",
                 peer,
@@ -1247,12 +1251,13 @@ impl Client {
                                         crate::p2p_ipc::dial_peer_zero_loopback(&peer_et)
                                             .await
                                             .map_err(|e| anyhow!(e))?;
-                                    let label = if st == 2 {
-                                        "EasyTier-P2P(双层加密)"
-                                    } else {
-                                        "EasyTier-P2P(双层加密·升级中)"
-                                    };
-                                    Ok((stream, None, label, true))
+                                    if st != 2 {
+                                        bail!(
+                                            "EasyTier 拨号时链路已退化为锚点中继 (state={})，SmartHybrid 放弃双层 TCP 中继回落原生",
+                                            st
+                                        );
+                                    }
+                                    Ok((stream, None, "EasyTier-P2P(双层加密)", true))
                                 }
                                 .boxed(),
                             )
@@ -1667,12 +1672,13 @@ impl Client {
                     let (stream, st) = crate::p2p_ipc::dial_peer_zero_loopback(&peer_et)
                         .await
                         .map_err(|e| anyhow!(e))?;
-                    let label = if st == 2 {
-                        "EasyTier-P2P(双层加密)"
-                    } else {
-                        "EasyTier-P2P(双层加密·升级中)"
-                    };
-                    Ok((stream, None, label, true))
+                    if st != 2 {
+                        bail!(
+                            "EasyTier 拨号时链路已退化为锚点中继 (state={})，SmartHybrid 放弃双层 TCP 中继回落原生",
+                            st
+                        );
+                    }
+                    Ok((stream, None, "EasyTier-P2P(双层加密)", true))
                 }
                 .boxed(),
             );

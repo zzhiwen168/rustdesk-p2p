@@ -29,8 +29,8 @@ use hbb_common::{config::Config, log, serde_json};
 use serde_derive::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// 默认数据面每连接 TCP 窗口大小（1024 KiB = 1 MiB）
-pub const DEFAULT_DATAPLANE_TCP_BUFFER_KIB: u32 = 1024;
+/// 默认数据面每连接 TCP 窗口大小（256 KiB：60ms RTT 下 BDP 仍达 ~34 Mbps，避免无 BBR 用户态 TCP 缓冲膨胀）
+pub const DEFAULT_DATAPLANE_TCP_BUFFER_KIB: u32 = 256;
 pub const MIN_DATAPLANE_TCP_BUFFER_KIB: u32 = 128;
 pub const MAX_DATAPLANE_TCP_BUFFER_KIB: u32 = 4096;
 

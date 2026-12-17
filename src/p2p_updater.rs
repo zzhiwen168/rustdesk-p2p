@@ -34,7 +34,7 @@ use std::{
 /// 当前编译期增强版语义版本号（CI 可通过 RUSTDESK_P2P_RELEASE_VERSION 注入）
 pub const CURRENT_P2P_VERSION: &str = match option_env!("RUSTDESK_P2P_RELEASE_VERSION") {
     Some(v) if !v.is_empty() => v,
-    _ => "1.5.3-p2p.6",
+    _ => "1.5.3-p2p.7",
 };
 
 /// 当前编译期内置的 32 字节 Ed25519 离线更新验签公钥（64 位 hex，由 CI 仓库变量注入）
@@ -124,7 +124,7 @@ impl P2pVersion {
             major: 1,
             minor: 5,
             patch: 3,
-            p2p_rev: 6,
+            p2p_rev: 7,
         })
     }
 }
