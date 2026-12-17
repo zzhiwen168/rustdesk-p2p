@@ -10,6 +10,10 @@
 ;      获取内核句柄后，在同一句柄上调用 `GetFileInformationByHandle`、`GetSecurityInfo` 与 `SetSecurityInfo`；
 ;    - 锁定 `{app}` 时**明确排除 `config` 子树**，`config` 目录严格锁死为 `SYSTEM + Administrators` 独占访问，
 ;      普通桌面 GUI 通过双向认证的 Named Pipe 与服务通信，不再需要任何文件级读取权限；
+;    - `config\p2p_secrets.dpapi` 由 `LocalSystem` 服务以 `SYSTEM` 独占 Protected DACL 创建；手动管理员覆盖升级时，
+;      安装程序仅在锁定 `config` 子树的极小窗口内按最小特权临时启用 `SeBackupPrivilege` / `SeRestorePrivilege` /
+;      `SeTakeOwnershipPrivilege`（结束后立即还原），仍全程通过单句柄 `OpenSafeHandle` 完成防重解析点、防硬链接
+;      与 ACL 自检，并保持 `p2p_secrets.dpapi` 为 `SYSTEM` 独占 Protected DACL，杜绝 `ExitCode=7`；
 ;    - 非破坏性覆盖升级：保留既有 `config\p2p_profiles.json`、`config\p2p_secrets.dpapi` 及历史旧版
 ;      `config\p2p_config.json`（交由系统服务首次启动时自动加密迁移至 DPAPI 并销毁明文）。
 
@@ -115,6 +119,7 @@ const
   RD_FILE_FLAG_OPEN_REPARSE_POINT = $00200000;
   RD_FILE_FLAG_BACKUP_SEMANTICS = $02000000;
   RD_FILE_SHARE_READ_WRITE_DEL = $00000007;
+  RD_FILE_ALL_ACCESS = $001F01FF;
   RD_WRITE_OR_MODIFY_MASK = $500D0156;
   RD_TRUSTED_INSTALLER_SID = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464';
   RD_SC_MANAGER_CONNECT = $0001;
@@ -122,6 +127,9 @@ const
   RD_SERVICE_STOPPED = $00000001;
   RD_SERVICE_RUNNING = $00000004;
   RD_ERROR_SERVICE_DOES_NOT_EXIST = 1060;
+  RD_TOKEN_QUERY = $0008;
+  RD_TOKEN_ADJUST_PRIVILEGES = $0020;
+  RD_SE_PRIVILEGE_ENABLED = $00000002;
 
 type
   TByHandleFileInfo = record
@@ -163,6 +171,19 @@ type
     dwWaitHint: DWORD;
   end;
 
+  TLuid = record
+    LowPart: DWORD;
+    HighPart: Longint;
+  end;
+
+  // 扁平映射 Win32 TOKEN_PRIVILEGES（单个特权条目，精确 16 字节，避免 Pascal Script 嵌套记录对齐风险）
+  TTokenPrivilegesSingle = record
+    PrivilegeCount: DWORD;
+    LuidLowPart: DWORD;
+    LuidHighPart: Longint;
+    Attributes: DWORD;
+  end;
+
 function GetFullPathNameW(lpFileName: string; nBufferLength: DWORD; lpBuffer: string; lpFilePart: Cardinal): DWORD;
   external 'GetFullPathNameW@kernel32.dll stdcall';
 function GetDriveTypeW(lpRootPathName: string): DWORD;
@@ -196,6 +217,8 @@ function GetFileInformationByHandle(hFile: THandle; var lpFileInformation: TByHa
   external 'GetFileInformationByHandle@kernel32.dll stdcall';
 function MoveFileExW(lpExistingFileName, lpNewFileName: string; dwFlags: DWORD): Integer;
   external 'MoveFileExW@kernel32.dll stdcall';
+function GetCurrentProcess: THandle;
+  external 'GetCurrentProcess@kernel32.dll stdcall';
 function GetCurrentProcessId: DWORD;
   external 'GetCurrentProcessId@kernel32.dll stdcall';
 function GetTickCount: DWORD;
@@ -270,6 +293,27 @@ function QueryServiceStatus(hService: THandle; var lpServiceStatus: TServiceStat
   external 'QueryServiceStatus@advapi32.dll stdcall';
 function CloseServiceHandle(hSCObject: THandle): Integer;
   external 'CloseServiceHandle@advapi32.dll stdcall';
+function OpenProcessToken(
+  ProcessHandle: THandle;
+  DesiredAccess: DWORD;
+  var TokenHandle: THandle
+): Integer;
+  external 'OpenProcessToken@advapi32.dll stdcall';
+function LookupPrivilegeValueW(
+  lpSystemName: Cardinal;
+  lpName: string;
+  var lpLuid: TLuid
+): Integer;
+  external 'LookupPrivilegeValueW@advapi32.dll stdcall';
+function AdjustTokenPrivileges(
+  TokenHandle: THandle;
+  DisableAllPrivileges: Integer;
+  var NewState: TTokenPrivilegesSingle;
+  BufferLength: DWORD;
+  var PreviousState: TTokenPrivilegesSingle;
+  var ReturnLength: DWORD
+): Integer;
+  external 'AdjustTokenPrivileges@advapi32.dll stdcall';
 
 var
   SetupFailedExitCode: Integer;
@@ -533,6 +577,166 @@ begin
   end;
 end;
 
+function EnableProcessPrivilege(const PrivName: string; var WasDisabled: Boolean): Boolean;
+var
+  Token: THandle;
+  Luid: TLuid;
+  NewState, PrevState: TTokenPrivilegesSingle;
+  RetLen: DWORD;
+  AdjOk: Boolean;
+  LastErr: Longint;
+begin
+  Result := False;
+  WasDisabled := False;
+  Token := 0;
+  if OpenProcessToken(GetCurrentProcess, RD_TOKEN_ADJUST_PRIVILEGES or RD_TOKEN_QUERY, Token) = 0 then
+    Exit;
+  try
+    if LookupPrivilegeValueW(0, PrivName, Luid) = 0 then
+      Exit;
+    NewState.PrivilegeCount := 1;
+    NewState.LuidLowPart := Luid.LowPart;
+    NewState.LuidHighPart := Luid.HighPart;
+    NewState.Attributes := RD_SE_PRIVILEGE_ENABLED;
+    PrevState.PrivilegeCount := 0;
+    PrevState.LuidLowPart := 0;
+    PrevState.LuidHighPart := 0;
+    PrevState.Attributes := 0;
+    RetLen := 0;
+    AdjOk := AdjustTokenPrivileges(Token, 0, NewState, SizeOf(PrevState), PrevState, RetLen) <> 0;
+    LastErr := DLLGetLastError;
+    if AdjOk and (LastErr = RD_ERROR_SUCCESS) then
+    begin
+      Result := True;
+      if (PrevState.PrivilegeCount = 1) and ((PrevState.Attributes and RD_SE_PRIVILEGE_ENABLED) = 0) then
+        WasDisabled := True;
+    end;
+  finally
+    CloseHandle(Token);
+  end;
+end;
+
+procedure DisableProcessPrivilege(const PrivName: string);
+var
+  Token: THandle;
+  Luid: TLuid;
+  NewState, PrevState: TTokenPrivilegesSingle;
+  RetLen: DWORD;
+begin
+  Token := 0;
+  if OpenProcessToken(GetCurrentProcess, RD_TOKEN_ADJUST_PRIVILEGES or RD_TOKEN_QUERY, Token) = 0 then
+    Exit;
+  try
+    if LookupPrivilegeValueW(0, PrivName, Luid) = 0 then
+      Exit;
+    NewState.PrivilegeCount := 1;
+    NewState.LuidLowPart := Luid.LowPart;
+    NewState.LuidHighPart := Luid.HighPart;
+    NewState.Attributes := 0;
+    PrevState.PrivilegeCount := 0;
+    PrevState.LuidLowPart := 0;
+    PrevState.LuidHighPart := 0;
+    PrevState.Attributes := 0;
+    RetLen := 0;
+    AdjustTokenPrivileges(Token, 0, NewState, SizeOf(PrevState), PrevState, RetLen);
+  finally
+    CloseHandle(Token);
+  end;
+end;
+
+function IsSecretVaultFileName(const FileName: string): Boolean;
+var
+  LowerName: string;
+begin
+  LowerName := LowerCase(FileName);
+  Result := (LowerName = 'p2p_secrets.dpapi') or (Pos('p2p_secrets.dpapi.tmp.', LowerName) = 1);
+end;
+
+// 核验 DPAPI 密钥仓严格满足受保护的 SYSTEM 独占 DACL（Owner 仅限 SYSTEM 或 Administrators，且 DACL 中仅存在 SYSTEM 允许项）
+function VerifyHandleSystemOnlyProtectedAcl(Handle: THandle): Boolean;
+var
+  OwnerSid, GroupSid, Dacl, Sacl, Sd: Cardinal;
+  Control: Word;
+  Revision, I: DWORD;
+  AclInfo: TAclSizeInfo;
+  AcePtr: Cardinal;
+  Prefix: TAcePrefix;
+  OwnerStr, AceSidStr: string;
+  HasSy: Boolean;
+begin
+  Result := False;
+  OwnerSid := 0; GroupSid := 0; Dacl := 0; Sacl := 0; Sd := 0;
+  if GetSecurityInfo(Handle, RD_SE_FILE_OBJECT, RD_OWNER_SECURITY_INFORMATION or RD_DACL_SECURITY_INFORMATION,
+     OwnerSid, GroupSid, Dacl, Sacl, Sd) <> RD_ERROR_SUCCESS then
+    Exit;
+  try
+    Control := 0; Revision := 0;
+    if (GetSecurityDescriptorControl(Sd, Control, Revision) = 0) or ((Control and RD_SE_DACL_PROTECTED) = 0) then
+      Exit;
+    OwnerStr := SidPtrToString(OwnerSid);
+    if ((CompareText(OwnerStr, 'S-1-5-18') <> 0) and (CompareText(OwnerStr, 'S-1-5-32-544') <> 0)) or (Dacl = 0) then
+      Exit;
+    if GetAclInformation(Dacl, AclInfo, SizeOf(AclInfo), RD_ACL_SIZE_INFORMATION) = 0 then
+      Exit;
+
+    HasSy := False;
+    for I := 0 to AclInfo.AceCount - 1 do
+    begin
+      AcePtr := 0;
+      if (GetAce(Dacl, I, AcePtr) = 0) or (AcePtr = 0) then
+        Exit;
+      CopyAcePrefix(Prefix, AcePtr, SizeOf(Prefix));
+      if Prefix.AceType <> RD_ACCESS_ALLOWED_ACE_TYPE then
+        Exit;
+      AceSidStr := SidPtrToString(AcePtr + 8);
+      if CompareText(AceSidStr, 'S-1-5-18') = 0 then
+      begin
+        if ((Prefix.AceFlags and RD_INHERIT_ONLY_ACE) = 0) and
+           ((Prefix.Mask and RD_FILE_ALL_ACCESS) = RD_FILE_ALL_ACCESS) then
+          HasSy := True;
+      end
+      else
+        Exit;
+    end;
+    Result := HasSy;
+  finally
+    if Sd <> 0 then
+      LocalFree(Sd);
+  end;
+end;
+
+function ApplyAndVerifySystemOnlySddlOnHandle(Handle: THandle; const Sddl: string): Boolean;
+var
+  Sd, OwnerSid, Dacl, SdSize: Cardinal;
+  DaclPresent, DaclDefaulted, OwnerDefaulted: Integer;
+  Status: DWORD;
+begin
+  Result := False;
+  Sd := 0; SdSize := 0;
+  if ConvertStringSecurityDescriptorToSecurityDescriptorW(Sddl, RD_SDDL_REVISION_1, Sd, SdSize) = 0 then
+    Exit;
+  try
+    OwnerSid := 0; Dacl := 0; OwnerDefaulted := 0; DaclPresent := 0; DaclDefaulted := 0;
+    if (GetSecurityDescriptorOwner(Sd, OwnerSid, OwnerDefaulted) = 0) or (OwnerSid = 0) then
+      Exit;
+    if (GetSecurityDescriptorDacl(Sd, DaclPresent, Dacl, DaclDefaulted) = 0) or (DaclPresent = 0) or (Dacl = 0) then
+      Exit;
+
+    Status := SetSecurityInfo(
+      Handle,
+      RD_SE_FILE_OBJECT,
+      RD_OWNER_SECURITY_INFORMATION or RD_DACL_SECURITY_INFORMATION or RD_PROTECTED_DACL_SECURITY_INFORMATION,
+      OwnerSid, 0, Dacl, 0
+    );
+    if Status <> RD_ERROR_SUCCESS then
+      Exit;
+    Result := VerifyHandleSystemOnlyProtectedAcl(Handle);
+  finally
+    if Sd <> 0 then
+      LocalFree(Sd);
+  end;
+end;
+
 function VerifyParentChainAdminSafe(const TargetDir: string): Boolean;
 var
   Cur, NextDir, DriveRoot: string;
@@ -572,16 +776,27 @@ var
   FindRec: TFindRec;
   FullChild: string;
   ErrCode: Integer;
+  PrimaryErr: Longint;
+  SecretReadOnlyVerified: Boolean;
 begin
   Result := False;
   DirHandle := OpenSafeHandle(Dir, RD_FILE_LIST_DIRECTORY or RD_READ_CONTROL or RD_WRITE_DAC or RD_WRITE_OWNER, True);
   if DirHandle = RD_INVALID_HANDLE_VALUE then
+  begin
+    Log('LockTreeByHandle: OpenSafeHandle failed for dir ' + Dir + ' (err=' + IntToStr(DLLGetLastError) + ')');
     Exit;
+  end;
   try
     if RequireExistingSafe and (not VerifyHandleAdminBoundary(DirHandle)) then
+    begin
+      Log('LockTreeByHandle: VerifyHandleAdminBoundary failed for dir ' + Dir);
       Exit;
+    end;
     if not ApplyAndVerifySddlOnHandle(DirHandle, DirSddl, AllowUsersReadExec) then
+    begin
+      Log('LockTreeByHandle: ApplyAndVerifySddlOnHandle failed for dir ' + Dir);
       Exit;
+    end;
   finally
     CloseHandle(DirHandle);
   end;
@@ -595,7 +810,10 @@ begin
           if (SkipSubdirName <> '') and (CompareText(FindRec.Name, SkipSubdirName) = 0) then
             Continue;
           if (FindRec.Attributes and RD_FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
+          begin
+            Log('LockTreeByHandle: Reparse point rejected: ' + AddBackslash(Dir) + FindRec.Name);
             Exit;
+          end;
           FullChild := AddBackslash(Dir) + FindRec.Name;
           if (FindRec.Attributes and RD_FILE_ATTRIBUTE_DIRECTORY) <> 0 then
           begin
@@ -606,12 +824,53 @@ begin
           begin
             ChildHandle := OpenSafeHandle(FullChild, RD_READ_CONTROL or RD_WRITE_DAC or RD_WRITE_OWNER, False);
             if ChildHandle = RD_INVALID_HANDLE_VALUE then
+            begin
+              PrimaryErr := DLLGetLastError;
+              // 兜底兼容被 GPO 剥离 SeRestorePrivilege 的极端管理员环境：
+              // 仅对 config 下的 DPAPI 密钥仓尝试只读安全句柄（仍严格校验非重解析点与单硬链接），
+              // 若其本身已满足 SYSTEM 独占 Protected DACL，则无需重写 ACL 即可安全放行。
+              SecretReadOnlyVerified := False;
+              if (not AllowUsersReadExec) and IsSecretVaultFileName(FindRec.Name) then
+              begin
+                ChildHandle := OpenSafeHandle(FullChild, RD_READ_CONTROL, False);
+                if ChildHandle <> RD_INVALID_HANDLE_VALUE then
+                begin
+                  try
+                    SecretReadOnlyVerified := VerifyHandleSystemOnlyProtectedAcl(ChildHandle);
+                  finally
+                    CloseHandle(ChildHandle);
+                  end;
+                end;
+              end;
+              if SecretReadOnlyVerified then
+                Continue;
+              Log('LockTreeByHandle: OpenSafeHandle failed for file ' + FullChild + ' (err=' + IntToStr(PrimaryErr) + ')');
               Exit;
+            end;
             try
               if RequireExistingSafe and (not VerifyHandleAdminBoundary(ChildHandle)) then
+              begin
+                Log('LockTreeByHandle: VerifyHandleAdminBoundary failed for file ' + FullChild);
                 Exit;
-              if not ApplyAndVerifySddlOnHandle(ChildHandle, FileSddl, AllowUsersReadExec) then
-                Exit;
+              end;
+              if (not AllowUsersReadExec) and IsSecretVaultFileName(FindRec.Name) then
+              begin
+                // 保持密钥仓为 SYSTEM 独占 Protected DACL：优先保留 O:SY，若无 SeRestorePrivilege 则回退为 O:BA + 仅 SYSTEM DACL
+                if (not ApplyAndVerifySystemOnlySddlOnHandle(ChildHandle, 'O:SYD:P(A;;FA;;;SY)')) and
+                   (not ApplyAndVerifySystemOnlySddlOnHandle(ChildHandle, 'O:BAD:P(A;;FA;;;SY)')) then
+                begin
+                  Log('LockTreeByHandle: Apply SYSTEM-only SDDL failed for secret file ' + FullChild);
+                  Exit;
+                end;
+              end
+              else
+              begin
+                if not ApplyAndVerifySddlOnHandle(ChildHandle, FileSddl, AllowUsersReadExec) then
+                begin
+                  Log('LockTreeByHandle: ApplyAndVerifySddlOnHandle failed for file ' + FullChild);
+                  Exit;
+                end;
+              end;
             finally
               CloseHandle(ChildHandle);
             end;
@@ -849,6 +1108,7 @@ function PrepareToInstall(var NeedsRestart: Boolean): string;
 var
   TargetDir, ExpectedDir, CfgDir, AppDirSddl, AppFileSddl, CfgDirSddl, CfgFileSddl: string;
   TargetExisted, CfgExisted, DirEmpty: Boolean;
+  BackupChanged, RestoreChanged, TakeOwnChanged: Boolean;
 begin
   Result := '';
   TargetDir := NormalizeFullPath(ExpandConstant('{app}'));
@@ -911,7 +1171,9 @@ begin
     Exit;
   end;
 
-  // 第二步：V2 架构下 `config` 子树严格仅限 SYSTEM + Administrators 访问（GUI 走双向认证 Named Pipe）
+  // 第二步：V2 架构下 `config` 子树严格仅限 SYSTEM + Administrators 访问（GUI 走双向认证 Named Pipe）；
+  // 为兼容手动以管理员身份覆盖安装已存在 `SYSTEM` 独占 `p2p_secrets.dpapi` 的机器，
+  // 仅在锁定 `config` 子树窗口内临时启用 SeBackup/SeRestore/SeTakeOwnership 特权，结束后立即还原。
   if not ForceDirectories(CfgDir) then
   begin
     Result := '创建配置目录失败：' + CfgDir;
@@ -919,10 +1181,25 @@ begin
   end;
   CfgDirSddl := 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)';
   CfgFileSddl := 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)';
-  if not LockTreeByHandle(CfgDir, CfgDirSddl, CfgFileSddl, '', False, CfgExisted) then
-  begin
-    Result := '既有配置子树未通过句柄级安全/硬链接/ACL 核验或加锁失败：' + CfgDir;
-    Exit;
+  BackupChanged := False;
+  RestoreChanged := False;
+  TakeOwnChanged := False;
+  EnableProcessPrivilege('SeBackupPrivilege', BackupChanged);
+  EnableProcessPrivilege('SeRestorePrivilege', RestoreChanged);
+  EnableProcessPrivilege('SeTakeOwnershipPrivilege', TakeOwnChanged);
+  try
+    if not LockTreeByHandle(CfgDir, CfgDirSddl, CfgFileSddl, '', False, CfgExisted) then
+    begin
+      Result := '既有配置子树未通过句柄级安全/硬链接/ACL 核验或加锁失败：' + CfgDir;
+      Exit;
+    end;
+  finally
+    if TakeOwnChanged then
+      DisableProcessPrivilege('SeTakeOwnershipPrivilege');
+    if RestoreChanged then
+      DisableProcessPrivilege('SeRestorePrivilege');
+    if BackupChanged then
+      DisableProcessPrivilege('SeBackupPrivilege');
   end;
 end;
 
